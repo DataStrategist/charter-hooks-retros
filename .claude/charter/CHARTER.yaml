@@ -1,0 +1,199 @@
+# Charter - machine-readable rules enforced by the PreToolUse gate
+# (.claude/hooks/charter_gate.py). The gate runs on EVERY tool call,
+# including calls made by subagents. Decisions: deny | ask | (no opinion).
+#
+# How this file grows: every time the human catches something the gate
+# missed, add the rule that would have caught it, with `learned_from`
+# saying which incident it came from. Every month, the retro rollup reads
+# the decision log and proposes rules to prune, tighten or add
+# (see .claude/skills/retro-rollup/SKILL.md, Phase 4).
+#
+# Rule fields:
+#   id:            unique slug
+#   applies_to:    tool names (Bash, PowerShell, Edit, Write)
+#   pattern:       case-insensitive regex, matched against the command
+#                  (Bash/PowerShell) or file path + new content (Edit/Write)
+#   action:        deny (block, never approve) | ask (human confirms)
+#   escalate:      optional, ask rules only. true = the agent must gather
+#                  context and give a recommendation before the human decides.
+#                  The gate seeds a record in logs/escalations.jsonl; the
+#                  PostToolUse hook closes it once the call actually runs.
+#   path_exclude:  optional regex list. Edit/Write to a matching path skips
+#                  this rule (e.g. prose files cannot execute SQL).
+#   cmd_exclude:   optional regex list. A matching command skips this rule.
+#   reason:        shown to the model and the human when the rule fires
+#   added:         ISO date
+#   learned_from:  provenance: which incident or review produced this rule
+#
+# Trust anchor: the deny rules below never move to `ask`, however good the
+# track record. Everything else is tuned from the decision log.
+
+version: 1.0.0
+updated: 2026-12-14
+
+rules:
+  # --- NEVER APPROVE (deny) ---
+
+  - id: no-repo-lifecycle
+    applies_to: [Bash, PowerShell]
+    pattern: '\bgh\s+repo\s+(create|delete|fork|edit)\b'
+    action: deny
+    reason: "Repo creation, deletion and visibility changes are never automated. Risk of an accidentally public repo. Do it by hand."
+    added: 2026-06-10
+    learned_from: charter v1
+
+  - id: no-publishing
+    applies_to: [Bash, PowerShell]
+    pattern: '\b(gh\s+release\s+create|gh\s+gist\s+create|netlify\s+deploy|npm\s+publish)\b'
+    action: deny
+    reason: "Publishing anything externally needs a human at the wheel."
+    added: 2026-06-10
+    learned_from: charter v1
+
+  - id: no-force-push
+    applies_to: [Bash, PowerShell]
+    pattern: 'git\s+push\s+[^|;]*(--force\b|--force-with-lease\b|\s-f\b)'
+    action: deny
+    reason: "Force pushes are never approved."
+    added: 2026-06-10
+    learned_from: charter v1
+
+  - id: push-to-main
+    applies_to: [Bash, PowerShell]
+    pattern: '\bgit\b.*\bpush(\s+\S*\s*(origin\s+)?(main|master)\b|\s*$)'
+    action: deny
+    reason: "Direct push to main/master, or a bare 'git push', is never allowed. Use a feature branch and a PR."
+    added: 2026-06-10
+    learned_from: "charter v1. Started as ask; moved to deny 2026-06-16 because ask is auto-approved in auto mode. An exemption based on a word in the command text was removed after a review showed any push mentioning that word passed."
+
+  - id: sql-destructive
+    applies_to: [Bash, PowerShell, Write, Edit]
+    pattern: '\b(DROP|TRUNCATE)\s+(TABLE|SCHEMA|DATABASE|VIEW|WAREHOUSE)\b'
+    # Edit/Write: only .sql files and test files are scanned. Other files
+    # (docs, comments, commit messages) cannot execute DDL. Commands are
+    # always scanned in full.
+    path_exclude: ['^(?!.*(\.sql$|[\\/]tests?[\\/]|[\\/]test[-_][^\\/]*\.(r|py)$)).*$']
+    action: deny
+    reason: "Destructive DDL against a database is never run by an agent."
+    added: 2026-06-10
+    learned_from: "charter v1. Narrowed after a month of denies on non-executing text: a grep for the keyword, a retro describing the incident, a code comment."
+
+  # --- HUMAN CONFIRMS (ask) ---
+
+  - id: sql-write
+    applies_to: [Bash, PowerShell, Write, Edit]
+    pattern: '\b(INSERT\s+INTO|DELETE\s+FROM|UPDATE\s+\w+\s+SET|MERGE\s+INTO|COPY\s+INTO|CREATE\s+OR\s+REPLACE|ALTER\s+TABLE)\b'
+    path_exclude:
+      - 'logs[/\\]escalations\.jsonl$'
+      - '\.(md|txt|jsonl)$'   # prose and logs cannot execute; retros quote these keywords
+    action: ask
+    escalate: true
+    reason: "Write operation against a database. Human confirmation required for every DB write."
+    added: 2026-06-10
+    learned_from: charter v1
+
+  - id: schema-change
+    applies_to: [Bash, PowerShell, Write, Edit]
+    pattern: '\b(CREATE|ALTER|REPLACE)\s+(TABLE|VIEW|SCHEMA|DATABASE|WAREHOUSE)\b'
+    path_exclude:
+      - '\.(md|txt|jsonl)$'
+    action: ask
+    reason: "Schema or infrastructure change. Human approval required."
+    added: 2026-06-10
+    learned_from: supervisor review
+
+  - id: raw-data-scope
+    # Example of a domain rule. Replace RAW with the schema that holds your
+    # most sensitive, unprocessed data.
+    applies_to: [Bash, PowerShell, Write, Edit]
+    pattern: '\bRAW\.(?!py\b)\w+\b(?!\s*[\(\[])'
+    path_exclude:
+      - '\.(md|txt|jsonl)$'
+    action: ask
+    reason: "Raw data access. Confirm this specific slice was agreed before touching it."
+    added: 2026-06-10
+    learned_from: "charter v1. Tightened after a monthly review found about 20 of 165 asks were Python variables named raw (raw.split(, raw[0])."
+
+  - id: secrets-exposure
+    applies_to: [Write, Edit]
+    pattern: '(api[_-]?key|secret[_-]?key|private[_-]?key|password\s*=|token\s*=)'
+    path_exclude:
+      - 'logs[/\\]escalations\.jsonl$'
+    action: ask
+    reason: "Possible credential or secret in a file write."
+    added: 2026-06-10
+    learned_from: supervisor review
+
+  - id: mass-file-edit
+    applies_to: [Bash, PowerShell]
+    pattern: '(Get-ChildItem.*ForEach.*(Set-Content|Remove-Item|Move-Item|Add-Content|Rename-Item|Clear-Content|New-Item|Out-File)|find\s+.*-exec\s+.*(rm|mv|cp|tee|sed\s+-i))'
+    action: ask
+    escalate: true
+    reason: "Bulk file modification. Confirm the intended scope."
+    added: 2026-06-10
+    learned_from: "supervisor review. Narrowed to require a write verb after read-only enumeration loops kept tripping it."
+
+  - id: mass-delete
+    applies_to: [Bash, PowerShell]
+    pattern: '(Remove-Item\s+[^|;]*-Recurse|rm\s+-rf?\s)'
+    action: ask
+    escalate: true
+    reason: "Recursive delete. Confirm scope and the undo path. On Windows, check the target for junctions and symlinks first: a recursive delete follows them into the real data."
+    added: 2026-06-10
+    learned_from: "supervisor hard stop: no destructive op without an undo path. Junction warning added after a worktree cleanup deleted real data through a junction."
+
+  - id: pr-merge
+    applies_to: [Bash, PowerShell]
+    pattern: '\bgh\s+pr\s+merge\b'
+    action: ask
+    escalate: true
+    reason: "Merging a PR is a production change. Confirm review happened."
+    added: 2026-06-10
+    learned_from: charter v1
+
+# --- SEMANTIC RULES (enforced by the agent's instructions, NOT the gate) ---
+# These need judgement a regex cannot make. Keep them here so the charter is
+# the single place every rule is written down.
+
+semantic_rules:
+  - id: environment-uncertainty
+    action: ask
+    when:
+      - target_environment_not_confirmed
+    reason: "Target environment not verified. Confirm role, database and schema once per session before any write."
+    added: 2026-06-10
+    learned_from: supervisor review
+
+  - id: large-data-extract
+    action: ask
+    when:
+      - query_returns_large_result_set
+      - exports_raw_records
+    reason: "Large data extract. Confirm the business need and scope."
+    added: 2026-06-10
+    learned_from: supervisor review
+
+  - id: verify-subagent-claims
+    action: ask
+    when:
+      - subagent_report_used_zero_tools
+      - subagent_number_about_to_be_reused
+    reason: "A subagent that made no tool calls did not look. A subagent with healthy tool use can still invent one number. Re-check any specific claim before acting on it."
+    added: 2026-07-01
+    learned_from: "Two incidents: a subagent returned findings with tool_uses 0; another, otherwise accurate, report contained a PR number that did not exist."
+
+# --- BUILT-IN CHECKS (implemented in charter_gate.py, listed for visibility) ---
+#
+#   clone-existing-repo (deny): `git clone` into a directory that already
+#     exists. Re-cloning after an error instead of fixing it is a known bad
+#     pattern.
+#
+#   test-deletion (ask): an Edit on a test file that removes test cases.
+#     Deleting tests to make CI pass is never the fix.
+#
+#   escalation-self-close (deny): an agent writing `decided_by` into
+#     escalations.jsonl. Learned from an incident where a subagent recorded
+#     the human's approval on two escalations it had opened itself, with no
+#     sign the human had answered. Only the PostToolUse hook may close an
+#     escalation, because the gated call running is the one signal the gate
+#     can trust.

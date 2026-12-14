@@ -1,0 +1,309 @@
+"""Charter gate - Claude Code PreToolUse/PostToolUse hook.
+
+Enforces .claude/charter/CHARTER.yaml deterministically on every tool call,
+including subagent calls, and logs every decision to JSONL.
+
+PreToolUse:  python charter_gate.py        -> may emit a deny/ask decision
+PostToolUse: python charter_gate.py --post -> logs that a flagged call ran
+             (an "ask" followed by a post record means the human approved)
+
+Design rule: FAIL OPEN. Any internal error is logged and the hook exits 0
+with no decision, so a gate bug can never brick the harness. Enforcement
+degrades to Claude Code's normal permission prompts, never to blocked tools.
+
+Paths (override with environment variables):
+  CHARTER_PATH             default: <repo>/.claude/charter/CHARTER.yaml
+  CHARTER_GATE_LOG         default: <repo>/.claude/logs/decisions.jsonl
+  CHARTER_GATE_ESCALATIONS default: <repo>/.claude/logs/escalations.jsonl
+"""
+
+import json
+import os
+import re
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+CLAUDE_DIR = Path(__file__).resolve().parents[1]
+CHARTER = Path(os.environ.get("CHARTER_PATH") or CLAUDE_DIR / "charter" / "CHARTER.yaml")
+LOG = Path(os.environ.get("CHARTER_GATE_LOG") or CLAUDE_DIR / "logs" / "decisions.jsonl")
+ESCALATIONS = Path(os.environ.get("CHARTER_GATE_ESCALATIONS") or CLAUDE_DIR / "logs" / "escalations.jsonl")
+EXCERPT_LIMIT = 2000  # keep full-ish commands for review, cap the pathological
+
+TEST_PATH = re.compile(r"(tests?[/\\]|testthat[/\\]|test[_-][^/\\]+\.(py|r)$|\.test\.[jt]sx?$)", re.I)
+TEST_CASE = re.compile(r"(test_that\s*\(|def\s+test_|\bit\s*\(|expect\w*\s*\()")
+
+# --- Read-only search exception ---
+# Rules match on literal text, so a command that only SEARCHES for a rule's
+# trigger words (grep for the keyword while diagnosing something) would trip
+# the same rule as a real execution. Exempt only when every chained segment
+# starts with a tool that can read or display text but never execute it.
+# Applies to sql-destructive and to every `ask` rule; other denies still fire.
+READONLY_TEXT_CMD = re.compile(
+    r'^(grep|egrep|fgrep|rg|ag|cat|head|tail|less|more|findstr|wc|type|cd|pwd)\b', re.I)
+# Split on &&, ; and | but not an escaped \| inside a grep pattern.
+CHAIN_SPLIT = re.compile(r'&&|;|(?<!\\)\|')
+
+
+def readonly_search_exception(rule, tool, cmd):
+    if rule["id"] != "sql-destructive" and rule.get("action") != "ask":
+        return False
+    if tool not in ("Bash", "PowerShell") or not cmd:
+        return False
+    segments = [s.strip() for s in CHAIN_SPLIT.split(cmd) if s.strip()]
+    return bool(segments) and all(READONLY_TEXT_CMD.match(seg) for seg in segments)
+
+
+# Secret-shaped assignments are redacted before excerpts reach the log.
+# The decision log must never become a credential store.
+SECRET_VALUE = re.compile(
+    r"((?:api[_-]?key|secret[_-]?key|private[_-]?key|password|token|pwd)\s*[=:]\s*)(['\"]?)\S+", re.I)
+
+
+def redact(text):
+    return SECRET_VALUE.sub(r"\1\2<REDACTED>", text)
+
+
+def log(record):
+    try:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        record["ts"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with LOG.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception:
+        pass  # logging must never break the gate
+
+
+def scannable_text(tool, ti):
+    """The parts of tool_input worth matching rules against."""
+    if tool in ("Bash", "PowerShell"):
+        return ti.get("command", "")
+    if tool == "Edit":
+        return "\n".join([ti.get("file_path", ""), ti.get("new_string", "")])
+    if tool == "Write":
+        return "\n".join([ti.get("file_path", ""), ti.get("content", "")])
+    return json.dumps(ti, ensure_ascii=False)
+
+
+ESCALATION_FILE = re.compile(r"escalations\.jsonl$", re.I)
+
+
+def escalation_self_close(tool, ti):
+    """Deny any agent-written Edit/Write to escalations.jsonl that sets
+    'decided_by'. Learned from an incident where a subagent recorded the
+    human's approval on escalations it had opened itself in the same turn.
+    Approvals are closed only by close_open_escalation() from PostToolUse:
+    the gated call having run is the one signal the gate can trust."""
+    if tool not in ("Edit", "Write"):
+        return None
+    if not ESCALATION_FILE.search(ti.get("file_path", "")):
+        return None
+    content = ti.get("new_string", ti.get("content", ""))
+    if '"decided_by"' not in content:
+        return None
+    return ("deny", "escalation-self-close",
+            "Agents may not write 'decided_by' into escalations.jsonl. Approved escalations are "
+            "closed automatically once the gated call runs. Rejected ones are closed by the human.",
+            False)
+
+
+def builtin_checks(tool, ti):
+    """Checks that need more than a regex.
+    Returns (decision, rule_id, reason, escalate) or None."""
+    hit = escalation_self_close(tool, ti)
+    if hit:
+        return hit
+    if tool in ("Bash", "PowerShell"):
+        cmd = ti.get("command", "")
+        m = re.search(r"git\s+clone\s+(\S+)(?:\s+(\S+))?", cmd)
+        if m and ("://" in m.group(1) or m.group(1).endswith(".git")):
+            target = m.group(2) or re.sub(r"\.git$", "", m.group(1).rstrip("/").split("/")[-1])
+            if not target.startswith("-"):
+                cwd = os.environ.get("CLAUDE_PROJECT_DIR", os.getcwd())
+                if (Path(cwd) / target).exists() or Path(target).exists():
+                    return ("deny", "clone-existing-repo",
+                            f"'{target}' already exists locally. Fix the error in the existing "
+                            "checkout instead of re-cloning.",
+                            False)
+    if tool == "Edit":
+        path = ti.get("file_path", "")
+        if TEST_PATH.search(path):
+            removed = (len(TEST_CASE.findall(ti.get("old_string", "")))
+                       - len(TEST_CASE.findall(ti.get("new_string", ""))))
+            if removed > 0:
+                return ("ask", "test-deletion",
+                        f"This edit removes {removed} test case(s) from {path}. "
+                        "Deleting tests to make CI pass is never the fix. Confirm intent.",
+                        True)
+    return None
+
+
+def load_rules():
+    import yaml
+    charter = yaml.safe_load(CHARTER.read_text(encoding="utf-8"))
+    return charter.get("rules", [])
+
+
+def path_excluded(rule, ti):
+    excludes = rule.get("path_exclude")
+    path = ti.get("file_path", "")
+    return bool(excludes and path) and any(re.search(p, path, re.I) for p in excludes)
+
+
+def cmd_excluded(rule, tool, cmd):
+    excludes = rule.get("cmd_exclude")
+    if not excludes or tool not in ("Bash", "PowerShell") or not cmd:
+        return False
+    return any(re.search(p, cmd, re.I) for p in excludes)
+
+
+def evaluate(tool, ti):
+    """Returns (decision, rule_id, reason, escalate) or None.
+    A deny anywhere wins; otherwise the first ask (builtin first) wins."""
+    hit = builtin_checks(tool, ti)
+    if hit and hit[0] == "deny":
+        return hit
+    text = scannable_text(tool, ti)
+    ask_hit = hit
+    cmd = ti.get("command", "") if tool in ("Bash", "PowerShell") else ""
+    for rule in load_rules():
+        if tool not in rule.get("applies_to", []) or not rule.get("pattern"):
+            continue
+        if readonly_search_exception(rule, tool, cmd):
+            continue
+        if path_excluded(rule, ti) or cmd_excluded(rule, tool, cmd):
+            continue
+        if re.search(rule["pattern"], text, re.I):
+            if rule["action"] == "deny":
+                return ("deny", rule["id"], rule["reason"], False)
+            if rule["action"] == "ask" and ask_hit is None:
+                ask_hit = ("ask", rule["id"], rule["reason"], bool(rule.get("escalate")))
+    return ask_hit
+
+
+def open_escalation(base, rule_id, reason):
+    """Seed an escalation record. The agent fills context_snapshot and
+    recommendation; the outcome is filled when the call runs (approved) or
+    by the human (rejected)."""
+    try:
+        ESCALATIONS.parent.mkdir(parents=True, exist_ok=True)
+        now = datetime.now(timezone.utc)
+        record = {
+            "escalation_id": f"esc_{now.strftime('%Y%m%d_%H%M%S')}_{rule_id}",
+            "session": base.get("session", ""),
+            "tool": base.get("tool", ""),
+            "excerpt": base.get("excerpt", ""),
+            "rule": rule_id,
+            "reason": reason,
+            "ts_opened": now.isoformat(timespec="seconds"),
+            "context_snapshot": None,
+            "recommendation": None,
+            "outcome": None,
+        }
+        with ESCALATIONS.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        return record["escalation_id"]
+    except Exception:
+        return None
+
+
+def close_open_escalation(base, rule_id):
+    """Mark the escalation for a call that has just run as approved.
+
+    Match on session + rule + exact excerpt, because several escalations of
+    the same rule can be open in one session (two PR merges a minute apart).
+    Fall back to session + rule if no excerpt matches. Among several matches
+    the NEWEST wins: older identical records come from attempts that failed
+    before PostToolUse fired (a merge that hit a conflict, then a successful
+    retry). Older ones stay open for the human."""
+    try:
+        if not ESCALATIONS.exists():
+            return
+        parsed = []
+        for line in ESCALATIONS.read_text(encoding="utf-8").splitlines():
+            try:
+                parsed.append((line, json.loads(line) if line.strip() else None))
+            except Exception:
+                parsed.append((line, None))  # keep unparseable lines verbatim
+
+        session, excerpt = base.get("session", ""), base.get("excerpt", "")
+        candidates = [
+            (i, rec) for i, (_, rec) in enumerate(parsed)
+            if rec and rec.get("outcome") is None
+            and rec.get("session") == session and rec.get("rule") == rule_id
+        ]
+        if not candidates:
+            return
+        exact = [c for c in candidates if c[1].get("excerpt") == excerpt]
+        idx, rec = max(exact or candidates, key=lambda c: (c[1].get("ts_opened", ""), c[0]))
+
+        rec["outcome"] = {
+            "decided_by": "charter_gate.py (PostToolUse, deterministic)",
+            "decision": "approved",
+            "ts_decided": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "note": "The call ran after the ask gate, so a permission decision was made. "
+                    "This does not certify the human reviewed this exact escalation.",
+        }
+        parsed[idx] = (json.dumps(rec, ensure_ascii=False), rec)
+        with ESCALATIONS.open("w", encoding="utf-8") as f:
+            for raw, rec2 in parsed:
+                f.write((json.dumps(rec2, ensure_ascii=False) if rec2 is not None else raw) + "\n")
+    except Exception:
+        pass  # fail open
+
+
+def main():
+    post = "--post" in sys.argv
+    try:
+        payload = json.load(sys.stdin)
+    except Exception:
+        return
+    tool = payload.get("tool_name", "")
+    ti = payload.get("tool_input", {}) or {}
+    excerpt = redact(scannable_text(tool, ti))[:EXCERPT_LIMIT]
+    base = {"session": payload.get("session_id", ""), "tool": tool, "excerpt": excerpt}
+
+    if post:
+        # Only record executions of calls the gate flagged, to keep the log lean.
+        try:
+            decision = evaluate(tool, ti)
+        except Exception:
+            decision = None
+        if decision:
+            log({**base, "phase": "post", "rule": decision[1], "note": "executed"})
+            if decision[3]:
+                close_open_escalation(base, decision[1])
+        return
+
+    try:
+        decision = evaluate(tool, ti)
+    except Exception as e:
+        log({**base, "phase": "pre", "decision": "error", "error": str(e)})
+        return
+
+    if decision is None:
+        log({**base, "phase": "pre", "decision": "pass"})
+        return
+
+    action, rule_id, reason, escalate = decision
+    log({**base, "phase": "pre", "decision": action, "rule": rule_id,
+         "reason": reason, "escalate": escalate})
+
+    prefix = f"[charter-gate:{rule_id}]"
+    if escalate:
+        esc_id = open_escalation(base, rule_id, reason)
+        prefix = f"[charter-gate:{rule_id}][escalation:{esc_id}]"
+        reason += (" This is an ESCALATION: gather context and give a recommendation "
+                   "with your confidence before the human decides.")
+
+    print(json.dumps({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": action,
+            "permissionDecisionReason": f"{prefix} {reason}",
+        }
+    }))
+
+
+if __name__ == "__main__":
+    main()

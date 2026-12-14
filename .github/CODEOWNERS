@@ -1,0 +1,7 @@
+# Charter changes need a second pair of eyes. Replace the placeholder with
+# your charter owner's GitHub handle (or a team) and uncomment, then turn on
+# "Require review from Code Owners" in branch protection.
+#
+# /.claude/charter/   @your-charter-owner
+# /.claude/hooks/     @your-charter-owner
+# /.claude/settings.json @your-charter-owner

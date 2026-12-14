@@ -5,18 +5,12 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python \"$CLAUDE_PROJECT_DIR/.claude/hooks/check_open_escalations.py\"",
+            "command": "python \"$CLAUDE_PROJECT_DIR/.claude/hooks/self_check.py\"",
             "timeout": 15
-          }
-        ]
-      }
-    ],
-    "SessionEnd": [
-      {
-        "hooks": [
+          },
           {
             "type": "command",
-            "command": "python \"$CLAUDE_PROJECT_DIR/.claude/hooks/check_open_escalations.py\" \"session close-out\"",
+            "command": "python \"$CLAUDE_PROJECT_DIR/.claude/hooks/check_open_escalations.py\"",
             "timeout": 15
           }
         ]

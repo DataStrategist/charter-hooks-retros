@@ -41,27 +41,43 @@ TEST_CASE = re.compile(r"(test_that\s*\(|def\s+test_|\bit\s*\(|expect\w*\s*\()")
 # Applies to sql-destructive and to every `ask` rule; other denies still fire.
 READONLY_TEXT_CMD = re.compile(
     r'^(grep|egrep|fgrep|rg|ag|cat|head|tail|less|more|findstr|wc|type|cd|pwd)\b', re.I)
-# Split on &&, ; and | but not an escaped \| inside a grep pattern.
-CHAIN_SPLIT = re.compile(r'&&|;|(?<!\\)\|')
+# Split on newlines, &&, ||, ; and | but not an escaped \| inside a grep pattern.
+CHAIN_SPLIT = re.compile(r'\r?\n|&&|\|\||;|(?<!\\)\|')
+# Command or process substitution runs code inside an otherwise read-only
+# command (cat $(...), cat <(...), backticks), so it voids the exception.
+SUBSTITUTION = re.compile(r'\$\(|<\(|>\(|`')
 
 
 def readonly_search_exception(rule, tool, cmd):
-    if rule["id"] != "sql-destructive" and rule.get("action") != "ask":
+    """Applies to every `ask` rule, and to a `deny` rule only if it sets
+    allow_readonly_search: true in the charter."""
+    if rule.get("action") != "ask" and not rule.get("allow_readonly_search"):
         return False
-    if tool not in ("Bash", "PowerShell") or not cmd:
+    if tool not in ("Bash", "PowerShell") or not cmd or SUBSTITUTION.search(cmd):
         return False
     segments = [s.strip() for s in CHAIN_SPLIT.split(cmd) if s.strip()]
     return bool(segments) and all(READONLY_TEXT_CMD.match(seg) for seg in segments)
 
 
-# Secret-shaped assignments are redacted before excerpts reach the log.
-# The decision log must never become a credential store.
-SECRET_VALUE = re.compile(
-    r"((?:api[_-]?key|secret[_-]?key|private[_-]?key|password|token|pwd)\s*[=:]\s*)(['\"]?)\S+", re.I)
+# Secret-shaped values are redacted before excerpts reach the log. This is
+# best effort: it catches common shapes, not every possible secret.
+SECRET_PATTERNS = [
+    # key = value / key: value / "key": "value", including names like AWS_SECRET_ACCESS_KEY
+    (re.compile(r"""((?:[\w-]*(?:api[_-]?key|secret|private[_-]?key|password|passwd|pwd|token|credential)[\w-]*)["']?\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s"',}]+)""", re.I),
+     r"\1<REDACTED>"),
+    (re.compile(r"(\bBearer\s+)\S+", re.I), r"\1<REDACTED>"),                  # Authorization headers
+    (re.compile(r"(\b[a-z][a-z0-9+.-]*://[^\s:/@]+:)[^\s@/]+(@)", re.I), r"\1<REDACTED>\2"),  # user:pw@host
+    (re.compile(r"\b(?:ghp|gho|ghs|github_pat|sk|xox[bp])[-_][A-Za-z0-9_-]{8,}"), "<REDACTED>"),  # known prefixes
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "<REDACTED>"),                         # AWS access key id
+    (re.compile(r"(\b(?:mysql|snowsql|sqlcmd|mongosh?|redis-cli)\b[^\n]*?\s-[pP]\s*)(?![-\s])\S+"),
+     r"\1<REDACTED>"),                                                          # DB CLI -p <password>
+]
 
 
 def redact(text):
-    return SECRET_VALUE.sub(r"\1\2<REDACTED>", text)
+    for pattern, repl in SECRET_PATTERNS:
+        text = pattern.sub(repl, text)
+    return text
 
 
 def log(record):
@@ -99,11 +115,12 @@ def escalation_self_close(tool, ti):
     if not ESCALATION_FILE.search(ti.get("file_path", "")):
         return None
     content = ti.get("new_string", ti.get("content", ""))
-    if '"decided_by"' not in content:
+    if '"decided_by"' not in content and not re.search(r'"outcome"\s*:\s*\{', content):
         return None
     return ("deny", "escalation-self-close",
-            "Agents may not write 'decided_by' into escalations.jsonl. Approved escalations are "
-            "closed automatically once the gated call runs. Rejected ones are closed by the human.",
+            "Agents may not write an outcome into escalations.jsonl. Approved escalations are "
+            "closed automatically once the gated call runs. Rejected ones are closed by a human "
+            "with .claude/hooks/close_escalation.py.",
             False)
 
 
@@ -173,7 +190,7 @@ def evaluate(tool, ti):
             continue
         if path_excluded(rule, ti) or cmd_excluded(rule, tool, cmd):
             continue
-        if re.search(rule["pattern"], text, re.I):
+        if re.search(rule["pattern"], text, re.I | re.M):
             if rule["action"] == "deny":
                 return ("deny", rule["id"], rule["reason"], False)
             if rule["action"] == "ask" and ask_hit is None:
@@ -212,10 +229,10 @@ def close_open_escalation(base, rule_id):
 
     Match on session + rule + exact excerpt, because several escalations of
     the same rule can be open in one session (two PR merges a minute apart).
-    Fall back to session + rule if no excerpt matches. Among several matches
-    the NEWEST wins: older identical records come from attempts that failed
-    before PostToolUse fired (a merge that hit a conflict, then a successful
-    retry). Older ones stay open for the human."""
+    No looser fallback: closing the wrong record is worse than leaving one
+    open. Among several matches the NEWEST wins: older identical records come
+    from attempts that failed before PostToolUse fired (a merge that hit a
+    conflict, then a successful retry). Older ones stay open for a human."""
     try:
         if not ESCALATIONS.exists():
             return
@@ -235,7 +252,9 @@ def close_open_escalation(base, rule_id):
         if not candidates:
             return
         exact = [c for c in candidates if c[1].get("excerpt") == excerpt]
-        idx, rec = max(exact or candidates, key=lambda c: (c[1].get("ts_opened", ""), c[0]))
+        if not exact:
+            return
+        idx, rec = max(exact, key=lambda c: (c[1].get("ts_opened", ""), c[0]))
 
         rec["outcome"] = {
             "decided_by": "charter_gate.py (PostToolUse, deterministic)",
@@ -278,11 +297,19 @@ def main():
     try:
         decision = evaluate(tool, ti)
     except Exception as e:
+        # Fail open, but loudly: the human must know the gate is not enforcing.
         log({**base, "phase": "pre", "decision": "error", "error": str(e)})
+        print(json.dumps({"systemMessage": f"CHARTER GATE NOT ENFORCING: {type(e).__name__}: {e}. "
+                                           "Run: python .claude/hooks/self_check.py"}))
         return
 
     if decision is None:
-        log({**base, "phase": "pre", "decision": "pass"})
+        # Passes are counted but their content is not kept unless asked for:
+        # the log should not become a copy of every file and query.
+        rec = {**base, "phase": "pre", "decision": "pass"}
+        if os.environ.get("CHARTER_GATE_LOG_PASS_CONTENT") != "1":
+            rec.pop("excerpt")
+        log(rec)
         return
 
     action, rule_id, reason, escalate = decision

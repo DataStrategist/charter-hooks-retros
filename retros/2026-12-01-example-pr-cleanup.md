@@ -1,5 +1,6 @@
 ---
 date: 2026-12-01
+author: "example"
 summary: "Example retro: merged two dependency PRs and cleaned up branches"
 intervention_type: [configure]
 failure_types: [STALE-REFERENCE, HALLUCINATION]

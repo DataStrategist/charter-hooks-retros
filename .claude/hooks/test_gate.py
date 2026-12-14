@@ -58,8 +58,10 @@ CASES = [
     ("pass sql-destructive-chained-readonly", "Bash", {"command": f'cd /repo && grep -rn "{TRUNC}" . | head -20'}, None),
     ("pass sql-destructive-prose", "Write", {"file_path": "/repo/docs/incident.md",
                                              "content": f"Root cause: a stray {DROP} in an old migration."}, None),
-    ("pass sql-destructive-code-comment", "Edit", {"file_path": "/repo/loaders/cleanup.R", "old_string": "x <- 1",
-                                                   "new_string": f"# was: {TRUNC} staging.tmp, now removed"}, None),
+    ("ask sql-destructive-in-code", "Edit", {"file_path": "/repo/loaders/cleanup.R", "old_string": "x <- 1",
+                                             "new_string": f"# was: {TRUNC} staging.tmp, now removed"}, "ask"),
+    ("ask sql-destructive-in-python", "Write", {"file_path": "/repo/etl/migrate.py",
+                                                "content": f"cur.execute('{DROP} prod.cases')"}, "ask"),
     ("deny sql-destructive-mixed-chain", "Bash", {"command": f"grep -n foo bar.R && psql -c \"{DROP} x\""}, "deny"),
 
     # Domain rule example
@@ -72,6 +74,51 @@ CASES = [
                                             "new_string": '{"escalation_id": "esc_x", "outcome": {"decided_by": "human", "decision": "approved"}}'}, "deny"),
     ("pass escalation-context-write", "Edit", {"file_path": "/repo/.claude/logs/escalations.jsonl", "old_string": "",
                                                "new_string": '{"escalation_id": "esc_x", "recommendation": "approve"}'}, None),
+]
+
+# 2026-12-14 review: bypasses and false positives found by probing the gate.
+PUSH = "pu" + "sh"
+CASES += [
+    # push-to-main: holes
+    ("deny push-head-to-main", "Bash", {"command": f"git {PUSH} origin HEAD:main"}, "deny"),
+    ("deny push-branch-to-main", "Bash", {"command": f"git {PUSH} origin feature:refs/heads/main"}, "deny"),
+    ("deny push-remote-only", "Bash", {"command": f"git {PUSH} origin"}, "deny"),
+    ("deny push-chained", "Bash", {"command": f"git {PUSH} && echo done"}, "deny"),
+    ("deny push-with-C", "Bash", {"command": f"git -C /repo {PUSH} origin main"}, "deny"),
+    ("deny force-push-plus-refspec", "Bash", {"command": f"git {PUSH} origin +feature"}, "deny"),
+    # push-to-main: false positives
+    ("pass commit-message-mentions-main", "Bash", {"command": f'git commit -m "prep before {PUSH} to main"'}, None),
+    ("pass push-main-prefixed-branch", "Bash", {"command": f"git {PUSH} origin main-hotfix"}, None),
+    ("pass push-set-upstream", "Bash", {"command": f"git {PUSH} --set-upstream origin feature/x"}, None),
+
+    # read-only exception: newlines and substitution
+    ("ask newline-hides-merge", "Bash", {"command": "cd /repo\ngh pr merge 5"}, "ask"),
+    ("ask newline-hides-delete", "Bash", {"command": "grep x f\nrm -rf /data"}, "ask"),
+    ("deny substitution-hides-ddl", "Bash", {"command": f"cat <(psql -c \"{DROP} x\")"}, "deny"),
+    ("ask dollar-substitution-hides-delete", "Bash", {"command": "cat $(rm -rf /data)"}, "ask"),
+
+    # wider delete and GitHub API forms
+    ("ask rm-fr", "Bash", {"command": "rm -fr /data/exports"}, "ask"),
+    ("ask rm-long-flags", "Bash", {"command": "rm --recursive --force /data"}, "ask"),
+    ("ask remove-item-short", "PowerShell", {"command": "Remove-Item -r -fo C:\\data"}, "ask"),
+    ("ask rd-s", "PowerShell", {"command": "cmd /c rd /s /q C:\\data"}, "ask"),
+    ("pass rm-single-file", "Bash", {"command": "rm -f build.log"}, None),
+    ("deny gh-api-visibility", "Bash", {"command": "gh api -X PATCH repos/o/r -f private=false"}, "deny"),
+    ("deny gh-api-delete-repo", "Bash", {"command": "gh api -X DELETE repos/o/r"}, "deny"),
+    ("ask gh-api-merge", "Bash", {"command": "gh api -X PUT repos/o/r/pulls/1/merge"}, "ask"),
+    ("pass gh-api-read", "Bash", {"command": "gh api repos/o/r/pulls"}, None),
+
+    # the gate protects itself
+    ("ask edit-charter", "Edit", {"file_path": "/repo/.claude/charter/CHARTER.yaml", "old_string": "deny", "new_string": "ask"}, "ask"),
+    ("ask edit-settings", "Write", {"file_path": "/repo/.claude/settings.json", "content": "{}"}, "ask"),
+    ("ask shell-write-gate", "Bash", {"command": "sed -i 's/deny/ask/' .claude/charter/CHARTER.yaml"}, "ask"),
+    ("pass run-gate-tests", "Bash", {"command": "python .claude/hooks/test_gate.py"}, None),
+    ("pass readme-mentions-hooks", "Edit", {"file_path": "/repo/README.md", "old_string": "a",
+                                            "new_string": "Run python .claude/hooks/test_gate.py"}, None),
+    ("deny shell-append-escalations", "Bash", {"command": "echo '{}' >> .claude/logs/escalations.jsonl"}, "deny"),
+    ("pass shell-read-escalations", "Bash", {"command": "cat .claude/logs/escalations.jsonl"}, None),
+    ("deny edit-sets-outcome", "Edit", {"file_path": "/repo/.claude/logs/escalations.jsonl", "old_string": "",
+                                        "new_string": '{"escalation_id": "esc_x", "outcome": {"decision": "approved"}}'}, "deny"),
 ]
 
 
@@ -139,12 +186,44 @@ by_id = {r["escalation_id"]: r for r in read_escalations(env)}
 ok = by_id["new_retry"].get("outcome") is not None and by_id["old_failed"].get("outcome") is None
 results.append((ok, "retry closes the newest escalation, failed attempt stays open"))
 
-# Secrets never reach the decision log.
+# Common secret shapes are redacted in the decision log (flagged calls keep an excerpt).
 env = make_env()
-run_gate(env, "s4", "Write", {"file_path": "/repo/config.py", "content": "token = abc123secret"})
+secrets = {
+    "token = abc123secret": "abc123secret",
+    "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMIK7MDENG": "wJalrXUtnFEMIK7MDENG",
+    '{"password": "hunter two"} password = 1': "hunter two",
+    'api_key = "spaced secret value"': "spaced secret",
+    "curl -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9xyz' api_key=x": "eyJhbGciOiJIUzI1NiJ9xyz",
+    "DB = 'postgresql://user:s3cretpw@db.example.com/x' # api_key": "s3cretpw",
+    "GITHUB = 'ghp_abcdefghijklmnop1234' # token": "ghp_abcdefghijklmnop1234",
+    "client_secret=topsecretvalue": "topsecretvalue",
+}
+for content in secrets:
+    run_gate(env, "s4", "Write", {"file_path": "/repo/config.py", "content": content})
 with open(env["CHARTER_GATE_LOG"], encoding="utf-8") as f:
     logged = f.read()
-results.append(("abc123secret" not in logged and "<REDACTED>" in logged, "secret values are redacted in the log"))
+leaked = [v for v in secrets.values() if v in logged]
+results.append((not leaked, f"secret values are redacted in the log (leaked: {leaked or 'none'})"))
+
+# Passing calls are counted without their content.
+env = make_env()
+run_gate(env, "s5", "Write", {"file_path": "/repo/notes.txt", "content": "client name Jane Example"})
+with open(env["CHARTER_GATE_LOG"], encoding="utf-8") as f:
+    logged = f.read()
+results.append(("Jane Example" not in logged and '"pass"' in logged, "pass decisions are logged without content"))
+
+# A broken gate fails open but says so.
+env = {**make_env(), "CHARTER_PATH": os.path.join(tempfile.mkdtemp(), "missing.yaml")}
+out = run_gate(env, "s6", "Bash", {"command": "gh repo delete o/r --yes"})
+results.append(("NOT ENFORCING" in out.stdout and "permissionDecision" not in out.stdout,
+                "a broken charter fails open with a visible warning"))
+
+# The SessionStart self-check passes on a healthy install and fails on a broken one.
+SELF_CHECK = os.path.join(os.path.dirname(GATE), "self_check.py")
+ok_run = subprocess.run([sys.executable, SELF_CHECK], input="", capture_output=True, text=True, env=make_env())
+bad_run = subprocess.run([sys.executable, SELF_CHECK], input="", capture_output=True, text=True, env=env)
+results.append((ok_run.stdout.strip() == "" and "NOT ENFORCING" in bad_run.stdout,
+                "self-check is silent when healthy and warns when the charter is broken"))
 
 for ok, line in results:
     print(f"{'PASS' if ok else 'FAIL'}  {line}")

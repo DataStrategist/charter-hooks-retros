@@ -32,7 +32,8 @@ def main():
         return
     if not open_records:
         return
-    print(f"CHARTER: {len(open_records)} open escalation(s). Close before {context}:")
+    print(f"CHARTER: {len(open_records)} open escalation(s). A human closes them with "
+          f"python .claude/hooks/close_escalation.py <id> rejected|approved \"why\":")
     for rec in open_records:
         print(f"  - {rec.get('escalation_id')} [{rec.get('rule')}] opened {rec.get('ts_opened')}: "
               f"{rec.get('excerpt', '')[:80]}")

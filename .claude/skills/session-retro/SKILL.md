@@ -23,19 +23,29 @@ retro (or write "None needed").
    the retro. Never write the `outcome` yourself: the gate denies any agent
    write containing `decided_by`. Approved calls are closed by the
    PostToolUse hook; rejected ones are closed by the human.
-2. **Loose ends.** Delete debugging scripts and temp files you created.
-   Check `git status` in every repo you touched. Confirm work is committed
-   and pushed, and clean up merged branches.
+2. **Loose ends.** List debugging scripts and temp files you created,
+   uncommitted changes (`git status` in every repo you touched) and merged
+   branches. Delete your own temp files. Anything else (commits, pushes,
+   branch deletion) only with the human's OK: a retro is a report, not a
+   cleanup job.
 3. **Docs drift.** If you changed behaviour, check the README and any
    instruction file that describes it still matches.
 
 ## Phase 2: Write the retro
 
-Save to `retros/YYYY-MM-DD-short-slug.md` with this frontmatter:
+Save to `retros/YYYY-MM-DD-author-short-slug.md` with this frontmatter.
+`author` is the human who ran the session (from `git config user.name` if
+unsure), so a team's retros do not collide and the rollup can split by
+person.
+
+Retros are committed to git. Never put personal data in them: no names of
+people in the data, no case references, no query results. Describe the
+shape of the problem instead.
 
 ```yaml
 ---
 date: YYYY-MM-DD
+author: ""                   # who ran the session
 summary: ""                  # one line: what the session was
 intervention_type: []        # build | fix | analyse | write | refactor | configure | triage | audit
 failure_types: []            # codes from FAILURE_TAXONOMY.md; [] if genuinely none

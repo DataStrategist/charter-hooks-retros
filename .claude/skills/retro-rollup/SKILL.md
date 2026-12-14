@@ -7,8 +7,17 @@ description: Monthly review across all session retros and the charter gate's dec
 
 This is the slow layer. The gate acts in milliseconds on every call; the
 retro records one session; the rollup looks at a month of both and decides,
-with the human, what the rules should be next month. Nothing in the charter
-or the instruction files changes without the human agreeing in Phase 5.
+with the charter owner, what the rules should be next month. Nothing in the
+charter or the instruction files changes without the charter owner agreeing
+in Phase 5.
+
+The charter owner is one named person (on a solo setup, you). On a team,
+charter changes also go through a PR reviewed by someone other than the
+person proposing them: `CODEOWNERS` in this repo enforces that on GitHub.
+
+Each person's decision log is local (`.claude/logs/`, git-ignored). On a
+team, collect everyone's `decisions.jsonl` for the month into one folder
+and pass them all to `charter_review.py --log a.jsonl b.jsonl ...`.
 
 Run it monthly. Mid-month (around the 15th), run only Phase 1 to fix
 missing retro fields while the sessions are still fresh.
@@ -56,8 +65,11 @@ It reads `.claude/logs/decisions.jsonl` and prints, per rule: how often it
 asked or denied, how often the call then ran (approved), and sample
 excerpts. Use it to propose:
 
-- **Prune:** an `ask` rule approved every single time is friction, not
-  protection. Propose narrowing it or removing it.
+- **Prune:** an `ask` rule approved every single time may be friction
+  rather than protection. Consider narrowing it, but first ask whether the
+  approvals were real reviews or habit. Rules guarding irreversible actions
+  (merges, deletes, DB writes) stay even if always approved: their value is
+  the one time someone says no.
 - **Tighten:** a rule firing on legitimate work (prose files, read-only
   searches, variable names). Propose a narrower pattern or a
   `path_exclude`/`cmd_exclude`, plus a `pass` test case for the false
@@ -77,7 +89,7 @@ If your instruction file keeps a capped list of core rules (we cap ours at
 
 The cap keeps the always-loaded instructions short enough to be followed.
 
-## Phase 5: Discuss with the human (do not skip)
+## Phase 5: Discuss with the charter owner (do not skip)
 
 The document is the input; the conversation is where the decisions are
 made. Present:
@@ -89,7 +101,7 @@ made. Present:
 - core-rule promotions and demotions from Phase 4
 - one or two questions where the data is open to more than one reading
 
-Record what the human agrees to and what they reject, and why.
+Record what the charter owner agrees to and what they reject, and why.
 
 ## Phase 6: Apply agreed changes
 

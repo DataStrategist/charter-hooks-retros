@@ -17,7 +17,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[4]
 DEFAULT_DIR = REPO / "retros"
-REQUIRED = ["date", "summary", "intervention_type", "failure_types", "charter_rules_fired",
+REQUIRED = ["date", "author", "summary", "intervention_type", "failure_types", "charter_rules_fired",
             "efficiency_score", "communication_score", "tool_calls", "failed_tool_calls", "processed"]
 
 
@@ -80,7 +80,7 @@ def main():
 
     eff, comm = [], []
     hours = tools = failed = pivots = 0.0
-    failures, interventions, rules = Counter(), Counter(), Counter()
+    failures, interventions, rules, authors = Counter(), Counter(), Counter(), Counter()
     low, high, missing, candidates = [], [], [], []
 
     for f in files:
@@ -105,6 +105,8 @@ def main():
         failures.update(x for x in yaml_list(fm, "failure_types") if x)
         interventions.update(x for x in yaml_list(fm, "intervention_type") if x)
         rules.update(x for x in yaml_list(fm, "charter_rules_fired") if x)
+        a = re.search(r"^author:\s*[\"']?([^\"'\n]*)", fm, re.M)
+        authors[(a.group(1).strip() if a else "") or "(no author)"] += 1
         candidates += [(f.name, cid) for cid in charter_candidates(text)]
 
     print("\n== Metadata audit")
@@ -122,6 +124,7 @@ def main():
     waste = f" ({failed / tools:.0%} waste)" if tools else ""
     print(f"   Tool calls          {tools:.0f}, failed {failed:.0f}{waste}")
 
+    show("Sessions by author", authors)
     show("Failure codes", failures)
     show("Intervention types", interventions)
     show("Charter rules fired", rules)

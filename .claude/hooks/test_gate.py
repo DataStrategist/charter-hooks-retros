@@ -108,6 +108,14 @@ CASES += [
     ("ask gh-api-merge", "Bash", {"command": "gh api -X PUT repos/o/r/pulls/1/merge"}, "ask"),
     ("pass gh-api-read", "Bash", {"command": "gh api repos/o/r/pulls"}, None),
 
+    # found while porting these fixes to a live gate
+    ("deny push-bare-redirect", "Bash", {"command": f"git {PUSH} 2>&1 | tail -3"}, "deny"),
+    ("ask rm-split-flags", "Bash", {"command": "rm -f -r /data"}, "ask"),
+    ("pass ps-rm-force-file", "PowerShell", {"command": "rm -Force build.log"}, None),
+    ("ask cat-redirect-over-charter", "Bash", {"command": "cat x > .claude/charter/CHARTER.yaml"}, "ask"),
+    ("deny cat-append-escalations", "Bash", {"command": "cat x >> .claude/logs/escalations.jsonl"}, "deny"),
+    ("pass readonly-with-devnull", "Bash", {"command": f"grep -rn \"{INS}\" . 2>/dev/null | head"}, None),
+
     # the gate protects itself
     ("ask edit-charter", "Edit", {"file_path": "/repo/.claude/charter/CHARTER.yaml", "old_string": "deny", "new_string": "ask"}, "ask"),
     ("ask edit-settings", "Write", {"file_path": "/repo/.claude/settings.json", "content": "{}"}, "ask"),

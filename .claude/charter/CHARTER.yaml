@@ -62,7 +62,7 @@ rules:
 
   - id: no-force-push
     applies_to: [Bash, PowerShell]
-    pattern: '\bgit\b[^\n;&|]*\bpush\b[^\n;&|]*(\s--force\b|\s--force-with-lease\b|\s-f\b|\s\+\S)'
+    pattern: '\bgit\b(\s+-c\s+("[^"]*"|''[^'']*''|\S+))*\s+push\b[^\n;&|]*\s(--force\b|--force-with-lease\b|-f\b|["'']?\+\S)'
     action: deny
     reason: "Force pushes are never approved, including the +refspec form."
     added: 2026-06-10
@@ -73,7 +73,7 @@ rules:
     # Two shapes: a refspec whose destination is main/master (main, HEAD:main,
     # feature:refs/heads/main), or a push with no refspec at all, which pushes
     # the current branch wherever it tracks.
-    pattern: '\bgit\b(\s+-[Cc]\s+\S+)*\s+push\b[^\n;&|]*\s(\S*:)?(refs/heads/)?(main|master)(?=\s|$|["'';&|])|\bgit\b(\s+-[Cc]\s+\S+)*\s+push(\s+-[-\w]+)*(\s+[\w.-]+)?\s*(?=$|[;&|]|\n)'
+    pattern: '\bgit\b(\s+-c\s+("[^"]*"|''[^'']*''|\S+))*\s+push\b([^\n;&|]*[\s"''](\S*:)?\+?(refs/heads/)?(main|master)(?=\s|$|["'';&|])|(\s+-[-\w]+)*(\s+[\w.-]+)?(\s*\d?>\S+)*[ \t]*(?=$|[\r;&|]))'
     action: deny
     reason: "Direct push to main/master, or a push with no branch named, is never allowed. Push a named feature branch and open a PR."
     added: 2026-06-10
@@ -181,7 +181,7 @@ rules:
 
   - id: mass-delete
     applies_to: [Bash, PowerShell]
-    pattern: '\brm\s+(-[^\s]*[rR]|--recursive)|\b(Remove-Item|ri|del|rmdir|rd)\b[^\n|;]*\s-r(ecurse)?\b|\b(rd|rmdir)\s+/s\b|\bshutil\.rmtree\b'
+    pattern: '\brm\s+(-\S+\s+)*(-[fivd]*r[fivdr]*(?=\s|$)|--recursive\b)|\b(Remove-Item|ri|rm|del|erase|rmdir|rd)\b[^\n|;&]*\s-r(ec?\w*)?(?=\s|$)|\b(rd|rmdir)\s+(/q\s+)?/s\b|\bshutil\.rmtree\b'
     action: ask
     escalate: true
     reason: "Recursive delete. Confirm scope and the undo path. On Windows, check the target for junctions and symlinks first: a recursive delete follows them into the real data."

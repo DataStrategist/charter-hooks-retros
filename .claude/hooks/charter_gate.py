@@ -46,6 +46,9 @@ CHAIN_SPLIT = re.compile(r'\r?\n|&&|\|\||;|(?<!\\)\|')
 # Command or process substitution runs code inside an otherwise read-only
 # command (cat $(...), cat <(...), backticks), so it voids the exception.
 SUBSTITUTION = re.compile(r'\$\(|<\(|>\(|`')
+# A redirect to a file writes, so it voids the exception too (2>/dev/null and
+# 2>&1 do not).
+HARMLESS_REDIRECT = re.compile(r'\d?>&\d|&?\d?>\s*(/dev/null|\$null)', re.I)
 
 
 def readonly_search_exception(rule, tool, cmd):
@@ -54,6 +57,9 @@ def readonly_search_exception(rule, tool, cmd):
     if rule.get("action") != "ask" and not rule.get("allow_readonly_search"):
         return False
     if tool not in ("Bash", "PowerShell") or not cmd or SUBSTITUTION.search(cmd):
+        return False
+    cmd = HARMLESS_REDIRECT.sub("", cmd)
+    if ">" in cmd:
         return False
     segments = [s.strip() for s in CHAIN_SPLIT.split(cmd) if s.strip()]
     return bool(segments) and all(READONLY_TEXT_CMD.match(seg) for seg in segments)

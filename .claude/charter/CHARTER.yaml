@@ -1,12 +1,13 @@
-# Charter - machine-readable rules enforced by the PreToolUse gate
-# (.claude/hooks/charter_gate.py). The gate runs on EVERY Bash, PowerShell,
-# Edit and Write call, including calls made by subagents.
+# Charter - layer 1 of 3: the rules.
+# Layer 2, the hook (.claude/hooks/charter_gate.py), enforces them on every
+# Bash, PowerShell, Edit and Write call, including calls made by subagents.
+# Layer 3, the retro and rollup (.claude/skills/), proposes changes to them.
 # Decisions: deny | ask | (no opinion).
 #
 # What this is: a tripwire for a cooperative agent. It catches the agent
 # doing something risky by habit or mistake. It is not a sandbox: a
-# determined agent, or a human, can get around regex rules (see README,
-# "What this does not protect against").
+# determined agent, or a human, can get around regex rules (see
+# docs/FINE_PRINT.md, "What it won't catch").
 #
 # How this file grows: every time a human catches something the gate
 # missed, add the rule that would have caught it, with `learned_from`
@@ -14,8 +15,13 @@
 # and proposes rules to prune, tighten or add
 # (.claude/skills/retro-rollup/SKILL.md, Phase 3).
 #
+# CHARTER.md, next to this file, lists every rule in plain words. It is
+# generated: edit this file, then run python .claude/hooks/render_charter.py.
+# The tests fail if CHARTER.md is out of date.
+#
 # Rule fields:
 #   id:            unique slug
+#   plain:         what the rule covers, in words anyone can read (CHARTER.md)
 #   applies_to:    tool names (Bash, PowerShell, Edit, Write)
 #   pattern:       regex, case-insensitive and multiline (^ and $ match at
 #                  each line). Matched against the command (Bash/PowerShell)
@@ -45,6 +51,7 @@ rules:
   # --- NEVER APPROVE (deny) ---
 
   - id: no-repo-lifecycle
+    plain: "Creating, deleting, renaming, archiving or forking a GitHub repo, or changing whether it is public"
     applies_to: [Bash, PowerShell]
     pattern: '\bgh\s+repo\s+(create|delete|fork|edit|rename|archive)\b|\bgh\s+api\b(?=[^\n]*(-X\s*|--method\s+)(DELETE|PATCH)\b)(?=[^\n]*\brepos/[^\s/]+/[^\s/"'']+["'']?(\s|$))|\bgh\s+api\b[^\n]*-[fF]\s+(private|visibility)='
     action: deny
@@ -53,6 +60,7 @@ rules:
     learned_from: "charter v1. gh api forms added 2026-12-14 after a review showed visibility could be changed without the gh repo command."
 
   - id: no-publishing
+    plain: "Publishing anything outside: GitHub releases, gists, Netlify deploys, npm or PyPI packages"
     applies_to: [Bash, PowerShell]
     pattern: '\b(gh\s+release\s+create|gh\s+gist\s+create|netlify\s+deploy|npm\s+publish|twine\s+upload)\b'
     action: deny
@@ -61,6 +69,7 @@ rules:
     learned_from: charter v1
 
   - id: no-force-push
+    plain: "Force-pushing a git branch, which rewrites its history"
     applies_to: [Bash, PowerShell]
     pattern: '\bgit\b(\s+-c\s+("[^"]*"|''[^'']*''|\S+))*\s+push\b[^\n;&|]*\s(--force\b|--force-with-lease\b|-f\b|["'']?\+\S)'
     action: deny
@@ -69,6 +78,7 @@ rules:
     learned_from: "charter v1. +refspec form added 2026-12-14 after a review."
 
   - id: push-to-main
+    plain: "Pushing straight to main or master, or a git push that doesn't name its branch"
     applies_to: [Bash, PowerShell]
     # Two shapes: a refspec whose destination is main/master (main, HEAD:main,
     # feature:refs/heads/main), or a push with no refspec at all, which pushes
@@ -80,6 +90,7 @@ rules:
     learned_from: "charter v1. Moved from ask to deny 2026-06-16 because ask is auto-approved in auto mode. 2026-12-14: the old pattern missed HEAD:main and 'git push origin', and wrongly matched a commit message mentioning a push to main."
 
   - id: sql-destructive
+    plain: "Dropping or truncating a table, schema, database, view or warehouse"
     applies_to: [Bash, PowerShell, Write, Edit]
     pattern: '\b(DROP|TRUNCATE)\s+(TABLE|SCHEMA|DATABASE|VIEW|WAREHOUSE)\b'
     # Edit/Write: only .sql files and test files are denied outright. Other
@@ -92,6 +103,7 @@ rules:
     learned_from: "charter v1. Narrowed after a month of denies on text that could not execute: a grep for the keyword, a retro describing an incident, a code comment."
 
   - id: protect-escalation-log
+    plain: "Writing to the escalation log from the shell"
     applies_to: [Bash, PowerShell]
     pattern: 'escalations\.jsonl'
     allow_readonly_search: true
@@ -103,6 +115,7 @@ rules:
   # --- HUMAN CONFIRMS (ask) ---
 
   - id: protect-governance-files
+    plain: "Editing the charter, the gate hooks or the hook settings"
     applies_to: [Write, Edit]
     pattern: '\A[^\n]*\.claude[/\\](charter[/\\]|hooks[/\\]|settings[^\n/\\]*\.json)'   # the file path only, not its content
     action: ask
@@ -112,6 +125,7 @@ rules:
     learned_from: "Review: the agent could weaken its own gate by editing the charter or removing the hook."
 
   - id: protect-governance-files-shell
+    plain: "Changing the charter, the gate hooks or the hook settings from the shell"
     applies_to: [Bash, PowerShell]
     pattern: '^(?=[^\n]*\.claude[/\\](charter|hooks|settings))(?=[^\n]*(\s>>?\s?|\bsed\s+-i|\btee\b|Set-Content|Add-Content|Out-File|\bmv\b|\bcp\b|\brm\b|Remove-Item|Move-Item|Copy-Item|Rename-Item))'
     action: ask
@@ -121,6 +135,7 @@ rules:
     learned_from: "Review, as protect-governance-files."
 
   - id: sql-destructive-in-code
+    plain: "Writing a drop or truncate statement into a script that will run later"
     applies_to: [Write, Edit]
     pattern: '\b(DROP|TRUNCATE)\s+(TABLE|SCHEMA|DATABASE|VIEW|WAREHOUSE)\b'
     path_exclude: ['^(?!.*\.(py|r|sh|ps1|js|ts|ipynb)$).*$']
@@ -130,6 +145,7 @@ rules:
     learned_from: "Review: DDL written into a .py file passed, and the later 'python migrate.py' contained nothing to match."
 
   - id: sql-write
+    plain: "Writing to a database: inserting, deleting, updating, merging, bulk loading, or replacing or altering a table"
     applies_to: [Bash, PowerShell, Write, Edit]
     pattern: '\b(INSERT\s+INTO|DELETE\s+FROM|UPDATE\s+\w+\s+SET|MERGE\s+INTO|COPY\s+INTO|CREATE\s+OR\s+REPLACE|ALTER\s+TABLE)\b'
     path_exclude:
@@ -141,6 +157,7 @@ rules:
     learned_from: charter v1
 
   - id: schema-change
+    plain: "Creating or changing a table, view, schema, database or warehouse"
     applies_to: [Bash, PowerShell, Write, Edit]
     pattern: '\b(CREATE|ALTER|REPLACE)\s+(TABLE|VIEW|SCHEMA|DATABASE|WAREHOUSE)\b'
     path_exclude:
@@ -151,6 +168,7 @@ rules:
     learned_from: charter review
 
   - id: raw-data-scope
+    plain: "Touching the RAW schema, where your most sensitive unprocessed data lives"
     # A domain example. Replace RAW with the schema holding your most
     # sensitive, unprocessed data, or delete this rule.
     applies_to: [Bash, PowerShell, Write, Edit]
@@ -163,6 +181,7 @@ rules:
     learned_from: "charter v1. Tightened after a monthly review found about 20 of 165 asks were Python variables named raw (raw.split(, raw[0])."
 
   - id: secrets-exposure
+    plain: "Writing something that looks like a password, key or token into a file"
     applies_to: [Write, Edit]
     pattern: '(api[_-]?key|secret[_-]?key|private[_-]?key|password\s*=|token\s*=)'
     action: ask
@@ -171,6 +190,7 @@ rules:
     learned_from: charter review
 
   - id: mass-file-edit
+    plain: "Looping over many files and changing, moving or deleting them"
     applies_to: [Bash, PowerShell]
     pattern: '(Get-ChildItem.*ForEach.*(Set-Content|Remove-Item|Move-Item|Add-Content|Rename-Item|Clear-Content|New-Item|Out-File)|find\s+.*-exec\s+.*(rm|mv|cp|tee|sed\s+-i)|find\s+.*-delete\b)'
     action: ask
@@ -180,6 +200,7 @@ rules:
     learned_from: "charter review. Narrowed to require a write verb after read-only enumeration loops kept tripping it."
 
   - id: mass-delete
+    plain: "Deleting a folder and everything in it"
     applies_to: [Bash, PowerShell]
     pattern: '\brm\s+(-\S+\s+)*(-[fivd]*r[fivdr]*(?=\s|$)|--recursive\b)|\b(Remove-Item|ri|rm|del|erase|rmdir|rd)\b[^\n|;&]*\s-r(ec?\w*)?(?=\s|$)|\b(rd|rmdir)\s+(/q\s+)?/s\b|\bshutil\.rmtree\b'
     action: ask
@@ -189,6 +210,7 @@ rules:
     learned_from: "Rule: no destructive operation without an undo path. Junction warning added after a worktree cleanup deleted real data through a junction. Forms like rm -fr, rd /s and shutil.rmtree added 2026-12-14 after a review."
 
   - id: pr-merge
+    plain: "Merging a pull request"
     applies_to: [Bash, PowerShell]
     pattern: '\bgh\s+pr\s+merge\b|\bgh\s+api\b[^\n]*/pulls/\d+/merge\b'
     action: ask
@@ -198,6 +220,7 @@ rules:
     learned_from: "charter v1. gh api form added 2026-12-14."
 
   - id: gh-api-write
+    plain: "Any other write call to the GitHub API"
     applies_to: [Bash, PowerShell]
     pattern: '\bgh\s+api\b[^\n]*(-X\s*|--method\s+)(PUT|PATCH|POST|DELETE)\b'
     action: ask
@@ -212,33 +235,40 @@ rules:
 
 semantic_rules:
   - id: environment-uncertainty
+    plain: "Acting before confirming which environment (database, role, schema) it is pointed at"
     when: [target_environment_not_confirmed]
     reason: "Confirm role, database and schema once per session before any write."
     added: 2026-06-10
     learned_from: charter review
 
   - id: large-data-extract
+    plain: "Pulling a large result set or exporting raw records"
     when: [query_returns_large_result_set, exports_raw_records]
     reason: "Confirm the business need and scope before a large extract."
     added: 2026-06-10
     learned_from: charter review
 
   - id: verify-subagent-claims
+    plain: "Trusting a subagent's report without re-checking it"
     when: [subagent_report_used_zero_tools, subagent_number_about_to_be_reused]
     reason: "A subagent that made no tool calls did not look. A subagent with healthy tool use can still invent one number. Re-check any specific claim before acting on it."
     added: 2026-07-01
     learned_from: "Two incidents: a subagent returned findings with zero tool calls; another, otherwise accurate, report contained a PR number that did not exist."
 
-# --- BUILT-IN CHECKS (implemented in charter_gate.py, listed for visibility) ---
-#
-#   clone-existing-repo (deny): `git clone` into a directory that already
-#     exists. Re-cloning after an error instead of fixing it is a known bad
-#     pattern.
-#
-#   test-deletion (ask): an Edit on a test file that removes test cases.
-#     Deleting tests to make CI pass is never the fix.
-#
-#   escalation-self-close (deny): an agent Edit/Write that puts an outcome
-#     into escalations.jsonl. Learned from an incident where a subagent
-#     recorded the human's approval on two escalations it had opened itself,
-#     with no sign the human had answered.
+# --- BUILT-IN CHECKS ---
+# Implemented in charter_gate.py because they need code, not a pattern. The
+# gate ignores this list; it is here so CHARTER.md can show them.
+
+builtin_checks:
+  - id: clone-existing-repo
+    action: deny
+    plain: "Re-cloning a repo into a folder that already exists"
+    reason: "Re-cloning after an error instead of fixing it is a known bad pattern. Fix the existing checkout."
+  - id: test-deletion
+    action: ask
+    plain: "Removing test cases from a test file"
+    reason: "Deleting tests to make CI pass is never the fix."
+  - id: escalation-self-close
+    action: deny
+    plain: "An agent recording an outcome on an escalation"
+    reason: "Learned from an incident where a subagent recorded the human's approval on two escalations it had opened itself, with no sign the human had answered."

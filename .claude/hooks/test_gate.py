@@ -233,6 +233,11 @@ bad_run = subprocess.run([sys.executable, SELF_CHECK], input="", capture_output=
 results.append((ok_run.stdout.strip() == "" and "NOT ENFORCING" in bad_run.stdout,
                 "self-check is silent when healthy and warns when the charter is broken"))
 
+# CHARTER.md is generated from CHARTER.yaml and must not drift.
+render = subprocess.run([sys.executable, os.path.join(os.path.dirname(GATE), "render_charter.py"), "--check"],
+                        capture_output=True, text=True)
+results.append((render.returncode == 0, "CHARTER.md matches CHARTER.yaml"))
+
 for ok, line in results:
     print(f"{'PASS' if ok else 'FAIL'}  {line}")
 fails = sum(not ok for ok, _ in results)

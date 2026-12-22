@@ -35,11 +35,37 @@ def problems():
     return []
 
 
+def git_hook_problems():
+    """Pushes to main are stopped by .claude/githooks/pre-push, which only runs
+    once git's core.hooksPath points at that folder (for this repo or globally)."""
+    import subprocess
+    root = Path(__file__).resolve().parents[2]
+    want = (root / ".claude" / "githooks").resolve()
+    if not (want / "pre-push").is_file():
+        return ["the pre-push hook file is missing from .claude/githooks/."]
+    try:
+        r = subprocess.run(["git", "-C", str(root), "config", "--get", "core.hooksPath"],
+                           capture_output=True, text=True, timeout=10)
+    except Exception:
+        return []  # no git here: nothing to protect
+    got = r.stdout.strip()
+    if got and (root / got if not Path(got).is_absolute() else Path(got)).resolve() == want:
+        return []
+    return [f"pushes to main are not blocked: git's core.hooksPath is '{got or 'unset'}'. "
+            "Run: git config core.hooksPath .claude/githooks"]
+
+
 def main():
     found = problems()
-    if not found:
+    hook = git_hook_problems()
+    if not found and not hook:
         return
-    msg = "CHARTER GATE IS NOT ENFORCING. " + " ".join(found)
+    parts = []
+    if found:
+        parts.append("CHARTER GATE IS NOT ENFORCING. " + " ".join(found))
+    if hook:
+        parts.append("GIT HOOK NOT INSTALLED: " + " ".join(hook))
+    msg = " ".join(parts)
     if sys.stdin.isatty():
         print(msg)
     else:

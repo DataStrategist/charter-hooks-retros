@@ -20,7 +20,7 @@ LEVELS = [
      "The gate refuses these outright, and no approval unlocks them.",
      lambda r: r.get("action") == "deny"),
     ("Ask first, with the agent's recommendation",
-     "The gate pauses and asks. The agent first gathers context and recommends yes or no, "
+     "The gate pauses and asks the human. The agent first gathers context and recommends yes or no, "
      "and the decision is logged so its judgement can be checked over time.",
      lambda r: r.get("action") == "ask" and r.get("escalate")),
     ("Ask first",
@@ -54,8 +54,26 @@ def table(rules, with_scope=True):
     return "\n".join(rows)
 
 
+def two_loop_section(charter, rules):
+    tl = charter.get("two_loop") or {}
+    chosen = [r for r in rules if r["id"] in set(tl.get("rules", []))]
+    if not chosen:
+        return []
+    reviewers = ", ".join(f"`{r}`" for r in tl.get("reviewers", []))
+    return ["", "## The supervisor runs it, after an independent review", "",
+            f"Only the `{tl.get('approver', 'supervisor')}` agent may run these. First a reviewer agent ({reviewers}) "
+            "checks the change on its own evidence and writes a verdict. The gate records who wrote it, and lets the "
+            f"supervisor's command through only if a passing verdict for that exact target is less than "
+            f"{tl.get('window_minutes', 60)} minutes old and unused. For a merge, the target is the repo, the PR and "
+            "its head commit. Without a verdict, the human decides. Any other agent is refused. "
+            "See [docs/TWO_LOOP.md](../../docs/TWO_LOOP.md).", "",
+            table(chosen)]
+
+
 def render(charter):
-    rules = charter.get("rules", [])
+    two_loop_ids = set((charter.get("two_loop") or {}).get("rules", []))
+    all_rules = charter.get("rules", [])
+    rules = [r for r in all_rules if r["id"] not in two_loop_ids]
     out = [
         "# The charter, in plain words",
         "",
@@ -71,6 +89,8 @@ def render(charter):
         chosen = [r for r in rules if match(r)]
         if chosen:
             out += ["", f"## {title}", "", blurb, "", table(chosen)]
+        if title == "Never allowed":
+            out += two_loop_section(charter, all_rules)
     builtins = charter.get("builtin_checks", [])
     if builtins:
         out += ["", "## Built into the gate", "",

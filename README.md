@@ -1,132 +1,68 @@
-# charter-hooks-retros
+# Charter, hooks and retros
 
-Hierarchical governance for Claude Code agents. Three layers, each slower
-and more considered than the one below:
+Hi, I'm Amit. I'm the whole data team at a small charity, so at some point I started handing work to AI agents. Then I handed over more work, to more agents, and realised I was now the only person checking what all of them were up to, on data I really don't want to get wrong.
 
-| Layer | Runs | What it does | Files |
-|---|---|---|---|
-| **Charter + hooks** | Every tool call, in milliseconds | A deterministic hook checks each Bash, PowerShell, Edit and Write call against a YAML charter. It denies, asks a human, or lets the call through, and logs the decision. | `.claude/charter/CHARTER.yaml`, `.claude/hooks/` |
-| **Session retro** | End of each session | The agent writes up what happened, every moment a human overrode it, and a draft rule for anything a human caught that no rule did. | `.claude/skills/session-retro/` |
-| **Retro rollup** | Monthly | Reads a month of retros and the decision log, and proposes rules to add, tighten or prune. The charter owner decides; the tests must stay green. | `.claude/skills/retro-rollup/` |
+And they do get things wrong! One told me all about some files it had never opened. Another wrote me a perfectly good report with a pull request in it that doesn't exist. My favourite (it was not my favourite at the time) was tidying up an old folder, followed a link out of it, and deleted real data on the other side.
 
-The loop: an incident shows up in a retro, becomes a charter candidate, is
-agreed in the rollup, lands in `CHARTER.yaml` with a test, and from then on
-the hook catches it on every call.
+I could have gone back to approving every little thing, but then what's the point of having agents? So after each mess I wrote down a rule, and got a script to enforce it so I didn't have to rely on anybody remembering, me included. This repo is what that grew into, with my own work stripped out so you can use it for yours. It's built for [Claude Code](https://claude.com/claude-code).
 
-## In production
+## The three layers
 
-This was extracted from a setup where one person runs a data team's work
-on sensitive data through about 30 agents and 95 skills. From June to
-December 2026 the gate checked about 50,000 tool calls: about 1,500 were
-paused for a human and 237 were refused. In November 2026: 7,856 calls,
-3.6% asked, 0.1% denied. The most common refusals were pushes to main,
-force pushes and destructive DDL, about 45 to 65 each. Some of the DDL
-refusals were false positives on text that could not execute (a grep, a
-comment, a retro), which is why that rule was later narrowed.
+| Layer | What it's for | Where it lives |
+|---|---|---|
+| **1. Charter** | The rules, written down: what an agent must never do, and what it has to ask me about first. | [CHARTER.md](.claude/charter/CHARTER.md) (plain words, generated from [CHARTER.yaml](.claude/charter/CHARTER.yaml)) |
+| **2. Hook** | A small script reads the charter before an agent runs a command or edits a file, then lets it through, stops to ask, or refuses. | [.claude/hooks/](.claude/hooks/) |
+| **3. Retro + rollup** | A retro at the end of a session says what went wrong. Once a month the rollup reads all the retros together and suggests changes to the charter. | [session-retro](.claude/skills/session-retro/SKILL.md), [retro-rollup](.claude/skills/retro-rollup/SKILL.md) |
 
-## Install
+They feed each other:
 
-Requires Python 3.10+ and PyYAML.
+```mermaid
+flowchart LR
+    C[Charter] -->|is enforced by| H[Hook]
+    H -->|what it stopped, and what it missed| R[Retro + rollup]
+    R -->|better rules, once I agree| C
+```
 
-1. Copy `.claude/` into your project, or merge `.claude/settings.json` into
-   your existing settings.
-2. Install PyYAML for the interpreter the hooks will use:
-   `python -m pip install pyyaml`. The hooks call `python`. If that is not
-   the right command on your machine (often `python3` on macOS and Linux),
-   change it in `.claude/settings.json`.
-3. Check it: `python .claude/hooks/self_check.py` prints nothing when the
-   gate can enforce, and a warning when it cannot.
-4. Run the tests: `python .claude/hooks/test_gate.py`
-5. Start Claude Code in the project and ask it to push to main. It is
-   refused with `[charter-gate:push-to-main]`.
+The third layer matters most to me, because a lot of my first rules were wrong. Some blocked me for *writing about* a dangerous command, and others missed things they should have caught. I only know that because something made me go back and look. The agents can suggest new rules, and nothing changes until I agree.
 
-The self-check also runs at every session start, so a missing PyYAML or a
-broken charter is shown to you rather than quietly switching the gate off.
+## Letting agents approve each other
 
-Logs are written to `.claude/logs/` (git-ignored): `decisions.jsonl` for
-every gated call, `escalations.jsonl` for asks that need a recommendation.
+Merges and database writes used to stop and ask me every time, and I said yes to nearly all of them. So now two agents handle those instead. A reviewer checks the change on its own evidence and writes a verdict, and only a supervisor agent can act, only on a passing verdict for that exact change. The hook checks who wrote what, so neither agent can do the other's job. When there's no verdict, it still comes to me.
 
-## Using it
+[How the two-loop works, and what it won't protect against.](docs/TWO_LOOP.md)
 
-- Say `retro` at the end of a session: the agent follows
-  `.claude/skills/session-retro/SKILL.md` and writes to `retros/`.
-- Say `monthly rollup` at the start of a month: the agent follows
-  `.claude/skills/retro-rollup/SKILL.md`, runs the two scripts, and walks
-  the charter owner through proposed changes.
-- `python .claude/skills/retro-rollup/scripts/charter_review.py 2026-11`
-  shows which rules are earning their keep.
-- `python .claude/hooks/close_escalation.py` lists open escalations; a
-  human closes a rejected one with
-  `python .claude/hooks/close_escalation.py <id> rejected "why"`.
+## Try it
 
-`retros/2026-12-01-example-pr-cleanup.md` is a sample retro. Delete it once
-you have real ones.
+You need Python 3.10 or newer, git, and a project you use Claude Code in.
 
-## Design rules
+1. Copy the `.claude` folder into your project. If you already have one, merge the hooks from [settings.json](.claude/settings.json) into yours.
+2. Install the one dependency: `python -m pip install pyyaml`
+3. Turn on the git hook that stops pushes to main: `git config core.hooksPath .claude/githooks`
+4. Check that it works: `python .claude/hooks/test_gate.py`
+5. Open Claude Code there and ask it to push to main. It should get told no.
 
-- **Fail open, loudly.** If the gate errors, it lets Claude Code's normal
-  permission prompts take over and shows a "not enforcing" warning. A gate
-  bug must never brick the harness, and must never go unnoticed.
-- **Deny rules only tighten.** Repo lifecycle, publishing, force push, push
-  to main and destructive DDL are never moved to `ask`.
-- **Only a call running proves approval.** The PostToolUse hook closes an
-  escalation when the gated call actually runs. An agent writing an outcome
-  into the escalation log is denied.
-- **The gate guards its own files.** Changes to the charter, the hooks or
-  the hook settings need a human's OK.
-- **Every rule says where it came from.** `learned_from` on each rule names
-  the incident or review that produced it.
-- **Logs keep what is needed, not everything.** Passing calls are counted
-  without their content. Flagged calls keep an excerpt with common secret
-  shapes redacted.
+If your machine says `python3` instead of `python`, change that in `settings.json` too, or the hooks won't start.
 
-## Teams
+Step 3 covers one repo. To cover every repo on your machine, point the global setting at the folder instead: `git config --global core.hooksPath /full/path/to/.claude/githooks`. Either way, the check that runs at the start of each session will tell you if it's missing.
 
-The loop works for one person and for a team. For a team:
+## Day to day
 
-- Name one **charter owner**. They run the monthly rollup and agree changes.
-- Turn on `.github/CODEOWNERS` so charter and hook changes need a review
-  from the charter owner, not just the person proposing them.
-- Retros carry an `author` field and the author in the file name, so
-  people's retros do not collide and the rollup can split by person.
-- Decision logs are per machine. For the monthly review, collect everyone's
-  `decisions.jsonl` and run
-  `charter_review.py 2026-11 --log alice.jsonl bob.jsonl`.
+Most of the time you won't notice it. When a rule does fire, you (and the agent) see which one and why.
 
-## What this does not protect against
+When you finish a piece of work, say **"retro"**. You'll get a write-up of what happened, including where *you* could have helped, which stings a bit but is usually fair. There's [an example](retros/2026-12-01-example-pr-cleanup.md) so you can see what you're in for.
 
-This is a tripwire for a cooperative agent: it catches risky actions taken
-by habit or mistake. It is not a sandbox.
+At the start of the month, say **"monthly rollup"** and set aside some proper time for it. It suggests rules to add, and points out any that are too jumpy or never fire. You don't have to agree with it. Whatever you do agree on goes into the charter, with a test so it stays fixed.
 
-- **Regex rules can be got around.** A command can do the same thing in a
-  form no rule matches (a script file that runs SQL, `psql -f file.sql`, an
-  alias). The tests list every bypass found so far; add yours when you find
-  one.
-- **Only Bash, PowerShell, Edit and Write are gated.** MCP tools (including
-  database MCP servers with write tools) and NotebookEdit are not. If your
-  agent can write to a database through MCP, add a matcher and rules for
-  those tools, or keep write tools disabled.
-- **`ask` is only as strong as the person answering.** In auto-approve or
-  bypass permission modes, ask rules may be approved without a human.
-  Anything that must never happen belongs in a `deny` rule.
-- **Redaction is best effort.** It catches common shapes (key=value, JSON
-  keys, bearer tokens, URL passwords, well-known token prefixes), not every
-  secret. Treat `.claude/logs/` as sensitive and do not share it.
-- **Retros are committed.** Do not put personal data in them (the retro
-  skill says so; check it is followed).
-- **The escalation log is rewritten in place** when a call is approved. If
-  several flagged calls run in parallel, a record can be lost.
-- **Semantic rules are documentation.** The `semantic_rules` in the charter
-  need judgement; copy them into your CLAUDE.md so the agent follows them.
+## What it won't stop
 
-## Adapting the charter
+It's good at catching a well-meaning agent about to do something daft, but it won't stop somebody who is trying to get past it. It also can't see everything: tools that reach your systems through MCP go straight past it unless you add them.
 
-The shipped rules suit a data team working on GitHub with SQL databases.
-`raw-data-scope` is a domain example: point it at your most sensitive
-schema, or delete it. For every rule you change, add a `pass` test for the
-false positive that prompted it and an `ask` or `deny` test for the risk it
-must still catch.
+So please keep your backups and your permissions in order, and read [the fine print](docs/FINE_PRINT.md) before you point this at anything that matters.
 
-## Licence
+## Changing the rules
 
-MIT. See `LICENSE`.
+The rules in here are the ones *I* needed, for GitHub and databases mostly. Some will be useless to you, so delete them, and add your own as things go wrong. Each rule has a `learned_from` line where you can note what happened.
+
+If you find a way around it (you will), I'd love to hear about it.
+
+MIT licence, so help yourself.

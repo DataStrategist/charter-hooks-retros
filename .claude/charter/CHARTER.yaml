@@ -44,8 +44,8 @@
 # The deny rules are the trust anchor. They are only ever tightened, never
 # moved to ask, however good the track record.
 
-version: 2.0.0
-updated: 2026-12-14
+version: 2.1.0
+updated: 2026-12-21
 
 rules:
   # --- NEVER APPROVE (deny) ---
@@ -77,17 +77,14 @@ rules:
     added: 2026-06-10
     learned_from: "charter v1. +refspec form added 2026-12-14 after a review."
 
-  - id: push-to-main
-    plain: "Pushing straight to main or master, or a git push that doesn't name its branch"
+  - id: git-hook-bypass
+    plain: "Getting around the pre-push git hook: --no-verify, changing core.hooksPath, or overriding git's config files"
     applies_to: [Bash, PowerShell]
-    # Two shapes: a refspec whose destination is main/master (main, HEAD:main,
-    # feature:refs/heads/main), or a push with no refspec at all, which pushes
-    # the current branch wherever it tracks.
-    pattern: '\bgit\b(\s+-c\s+("[^"]*"|''[^'']*''|\S+))*\s+push\b([^\n;&|]*[\s"''](\S*:)?\+?(refs/heads/)?(main|master)(?=\s|$|["'';&|])|(\s+-[-\w]+)*(\s+[\w.-]+)?(\s*\d?>\S+)*[ \t]*(?=$|[\r;&|]))'
+    pattern: '\bgit\b[^\n;&|]*\s--no-verify\b|\bcore\.hooks_?path\b|\bGIT_CONFIG_(GLOBAL|SYSTEM|NOSYSTEM|COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)\b'
     action: deny
-    reason: "Direct push to main/master, or a push with no branch named, is never allowed. Push a named feature branch and open a PR."
-    added: 2026-06-10
-    learned_from: "charter v1. Moved from ask to deny 2026-06-16 because ask is auto-approved in auto mode. 2026-12-14: the old pattern missed HEAD:main and 'git push origin', and wrongly matched a commit message mentioning a push to main."
+    reason: "Pushes to main are stopped by the pre-push hook in .claude/githooks/, not by a pattern here. Skipping or redirecting the hook is never automated. Push a feature branch and open a PR."
+    added: 2026-12-21
+    learned_from: "Replaces push-to-main, which guessed the target branch from the command text and needed a pattern fix almost every month. The hook reads the real target from git."
 
   - id: sql-destructive
     plain: "Dropping or truncating a table, schema, database, view or warehouse"
@@ -115,9 +112,9 @@ rules:
   # --- HUMAN CONFIRMS (ask) ---
 
   - id: protect-governance-files
-    plain: "Editing the charter, the gate hooks or the hook settings"
+    plain: "Editing the charter, the gate hooks, the git hooks, the agent definitions or the hook settings"
     applies_to: [Write, Edit]
-    pattern: '\A[^\n]*\.claude[/\\](charter[/\\]|hooks[/\\]|settings[^\n/\\]*\.json)'   # the file path only, not its content
+    pattern: '\A[^\n]*\.claude[/\\](charter[/\\]|hooks[/\\]|githooks[/\\]|agents[/\\]|settings[^\n/\\]*\.json)'   # the file path only, not its content
     action: ask
     escalate: true
     reason: "Change to the charter, the gate or the hook settings. Only changes agreed in a rollup should land here; run the tests afterwards."
@@ -125,9 +122,9 @@ rules:
     learned_from: "Review: the agent could weaken its own gate by editing the charter or removing the hook."
 
   - id: protect-governance-files-shell
-    plain: "Changing the charter, the gate hooks or the hook settings from the shell"
+    plain: "Changing the charter, the gate hooks, the git hooks, the agent definitions or the hook settings from the shell"
     applies_to: [Bash, PowerShell]
-    pattern: '^(?=[^\n]*\.claude[/\\](charter|hooks|settings))(?=[^\n]*(\s>>?\s?|\bsed\s+-i|\btee\b|Set-Content|Add-Content|Out-File|\bmv\b|\bcp\b|\brm\b|Remove-Item|Move-Item|Copy-Item|Rename-Item))'
+    pattern: '^(?=[^\n]*\.claude[/\\](charter|hooks|githooks|agents|settings))(?=[^\n]*(\s>>?\s?|\bsed\s+-i|\btee\b|Set-Content|Add-Content|Out-File|\bmv\b|\bcp\b|\brm\b|Remove-Item|Move-Item|Copy-Item|Rename-Item))'
     action: ask
     escalate: true
     reason: "Shell write to the charter, the gate or the hook settings."
@@ -181,13 +178,13 @@ rules:
     learned_from: "charter v1. Tightened after a monthly review found about 20 of 165 asks were Python variables named raw (raw.split(, raw[0])."
 
   - id: secrets-exposure
-    plain: "Writing something that looks like a password, key or token into a file"
-    applies_to: [Write, Edit]
-    pattern: '(api[_-]?key|secret[_-]?key|private[_-]?key|password\s*=|token\s*=)'
+    plain: "Putting an actual password, key, token or webhook URL into a file or a command"
+    applies_to: [Write, Edit, Bash, PowerShell]
+    pattern: '\beyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,}|\b(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_\w{40,})|\bsk-(ant-|proj-)?[\w-]{20,}|\blsv2_(pt|sk)_\w{20,}|\bAKIA[0-9A-Z]{16}\b|\bops_[\w-]{40,}|-----BEGIN ([A-Z]+ )?PRIVATE KEY-----|\b[a-z][a-z0-9+.-]*://[^\s:/@\"''<>{}$]+:(?![\s<{$*])(?!(password|pass|pwd|secret|changeme|xxx+)@)[^\s@/\"'']{4,}@|hooks\.slack\.com/services/|webhook\.office\.com/webhookb2/|[?&]sig=[\w%-]{20,}|\bxox[abprs]-[\w-]{10,}|\b\w*(API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|WEBHOOK)\b[\"'']?\s*[=:]\s*[\"'']?(?=[^\s\"'']*\d)[A-Za-z0-9][\w\-./+=]{19,}'
     action: ask
-    reason: "Possible credential or secret in a file write."
+    reason: "This looks like a real credential written out in full. Read it from an environment variable or a secrets store instead, unless this is deliberate setup such as a .env file."
     added: 2026-06-10
-    learned_from: charter review
+    learned_from: "charter review. Rewritten 2026-12-21 to match credential values instead of words: the word version fired on most code that merely reads a credential (about 98% approved) and missed a full token pasted into a shell command."
 
   - id: mass-file-edit
     plain: "Looping over many files and changing, moving or deleting them"
@@ -227,6 +224,21 @@ rules:
     reason: "Write call to the GitHub API. Confirm what it changes."
     added: 2026-12-14
     learned_from: "Review: gh api can do what the gh pr and gh repo rules block."
+
+# --- TWO-LOOP APPROVAL (enforced by .claude/hooks/two_loop.py) ---
+# For these rules only the approver agent may run the command, and only on a
+# passing verdict that a reviewer agent wrote for that exact target in the last
+# window_minutes. Without one, the human decides (ask); in auto mode, where an
+# ask can be approved by a classifier, it is refused. Agent identity comes from
+# the agent_type and agent_id Claude Code puts on every subagent's tool calls.
+# Paths are relative to the project root. See docs/TWO_LOOP.md.
+two_loop:
+  rules: [pr-merge, sql-write]
+  approver: supervisor
+  reviewers: [reviewer]
+  verdict_dir: .claude/verdicts
+  verdict_log: .claude/logs/verdicts.jsonl
+  window_minutes: 60
 
 # --- SEMANTIC RULES: documentation only ---
 # The gate cannot evaluate these; they need judgement. Copy them into your

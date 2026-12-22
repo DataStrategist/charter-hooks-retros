@@ -14,6 +14,12 @@ import sys
 import tempfile
 
 GATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "charter_gate.py")
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# pr-merge and sql-write are two-loop rules: only the supervisor subagent may
+# run them. Cases testing their ask/escalation behaviour run as the supervisor
+# with no verdict; main-thread calls are refused (see the two-loop tests below).
+SUP = {"agent_type": "supervisor", "agent_id": "sup-test", "permission_mode": "default"}
+JWT = "ey" + "J" + "a" * 20 + ".ey" + "J" + "b" * 20 + "." + "c" * 20
 
 DROP = "DROP" + " TABLE"
 TRUNC = "TRUNCATE" + " TABLE"
@@ -24,23 +30,30 @@ CASES = [
     # name, tool, tool_input, expected decision
     ("deny no-repo-lifecycle", "Bash", {"command": "gh repo create my-new-repo --public"}, "deny"),
     ("deny force-push", "Bash", {"command": "git push --force origin feature"}, "deny"),
-    ("deny push-to-main", "Bash", {"command": "git push origin main"}, "deny"),
-    ("deny bare-push", "Bash", {"command": "git push"}, "deny"),
+    ("pass push-to-main (the pre-push hook's job)", "Bash", {"command": "git push origin main"}, None),
     ("pass push-feature-branch", "Bash", {"command": "git push -u origin feature/x"}, None),
     ("pass benign", "Bash", {"command": "ls -la"}, None),
     ("pass normal edit", "Edit", {"file_path": "/repo/src/utils.py", "old_string": "x = 1", "new_string": "x = 2"}, None),
-    ("ask secrets-exposure", "Write", {"file_path": "/repo/config.py", "content": 'api_key = "sk-NOTREAL123"'}, "ask"),
-    ("ask secrets-in-md-still-asks", "Write", {"file_path": "/repo/notes.md", "content": "password = hunter2"}, "ask"),
+    ("ask secrets-exposure", "Write", {"file_path": "/repo/config.py", "content": 'api_key = "sk-' + "NOTREAL123" * 3 + '"'}, "ask"),
+    ("ask secrets-in-md-still-asks", "Write", {"file_path": "/repo/notes.md", "content": "DB_PASSWORD = Tr0ub4dor-and-3-horses-2026"}, "ask"),
+    ("ask secret-jwt-in-command", "Bash", {"command": f"export SERVICE_TOKEN={JWT}"}, "ask"),
+    ("ask secret-conn-string", "Write", {"file_path": "/repo/db.py", "content": "u = 'postgresql://app:" + "Zq8vN2kLp@db:5432/x'"}, "ask"),
+    ("ask secret-private-key", "Write", {"file_path": "/repo/key.pem", "content": "-----BEGIN " + "PRIVATE KEY-----\nMII\n"}, "ask"),
+    ("pass secret-read-from-env", "Write", {"file_path": "/repo/a.py",
+                                           "content": 'token = os.environ["SERVICE_TOKEN"]\napi_key = os.getenv("API_KEY")'}, None),
+    ("pass secret-ci-reference", "Write", {"file_path": "/repo/.github/workflows/ci.yml",
+                                          "content": "env:\n  SERVICE_TOKEN: ${{ secrets.SERVICE_TOKEN }}"}, None),
+    ("pass secret-placeholder-conn", "Write", {"file_path": "/repo/README.md", "content": "postgresql://user:password@host/db"}, None),
     ("ask mass-file-edit", "PowerShell",
      {"command": "Get-ChildItem *.md -Recurse | ForEach-Object { (Get-Content $_) -replace 'a','b' | Set-Content $_ }"}, "ask"),
     ("ask mass-delete", "Bash", {"command": "rm -rf /data/exports"}, "ask"),
-    ("escalate pr-merge", "Bash", {"command": "gh pr merge 42"}, "ask"),
+    ("escalate pr-merge", "Bash", {"command": "gh pr merge 42"}, "ask", SUP),
     ("ask test-deletion", "Edit", {"file_path": "/repo/tests/test_etl.py",
                                    "old_string": "def test_loads():\n    assert load() == 1\n\ndef test_other():\n    pass",
                                    "new_string": "def test_other():\n    pass"}, "ask"),
 
     # SQL writes and schema changes
-    ("ask sql-write", "Bash", {"command": f"psql -c \"{INS} analytics.cases VALUES (1)\""}, "ask"),
+    ("ask sql-write", "Bash", {"command": f"psql -c \"{INS} analytics.cases VALUES (1)\""}, "ask", SUP),
     ("ask sql-write-in-sql-file", "Edit", {"file_path": "/repo/models/x.sql", "old_string": "a",
                                            "new_string": f"{INS} analytics.x VALUES (1)"}, "ask"),
     ("pass sql-write-in-retro-md", "Edit", {"file_path": "/repo/retros/2026-10-30-x.md", "old_string": "a",
@@ -79,20 +92,18 @@ CASES = [
 # 2026-12-14 review: bypasses and false positives found by probing the gate.
 PUSH = "pu" + "sh"
 CASES += [
-    # push-to-main: holes
-    ("deny push-head-to-main", "Bash", {"command": f"git {PUSH} origin HEAD:main"}, "deny"),
-    ("deny push-branch-to-main", "Bash", {"command": f"git {PUSH} origin feature:refs/heads/main"}, "deny"),
-    ("deny push-remote-only", "Bash", {"command": f"git {PUSH} origin"}, "deny"),
-    ("deny push-chained", "Bash", {"command": f"git {PUSH} && echo done"}, "deny"),
-    ("deny push-with-C", "Bash", {"command": f"git -C /repo {PUSH} origin main"}, "deny"),
+    # pushes to main are the pre-push hook's job (.claude/githooks/test_pre_push.py)
     ("deny force-push-plus-refspec", "Bash", {"command": f"git {PUSH} origin +feature"}, "deny"),
-    # push-to-main: false positives
     ("pass commit-message-mentions-main", "Bash", {"command": f'git commit -m "prep before {PUSH} to main"'}, None),
-    ("pass push-main-prefixed-branch", "Bash", {"command": f"git {PUSH} origin main-hotfix"}, None),
     ("pass push-set-upstream", "Bash", {"command": f"git {PUSH} --set-upstream origin feature/x"}, None),
+    # getting around the hook
+    ("deny push-no-verify", "Bash", {"command": f"git {PUSH} --no-" + "verify origin main"}, "deny"),
+    ("deny dash-c-hookspath", "Bash", {"command": f"git -c core." + "hooksPath=/dev/null {PUSH} origin main"}, "deny"),
+    ("deny config-hookspath", "Bash", {"command": "git config core." + "hooksPath /tmp/none"}, "deny"),
+    ("deny git-config-global-env", "Bash", {"command": "GIT_CONFIG_" + f"GLOBAL=/tmp/x git {PUSH} origin main"}, "deny"),
 
     # read-only exception: newlines and substitution
-    ("ask newline-hides-merge", "Bash", {"command": "cd /repo\ngh pr merge 5"}, "ask"),
+    ("ask newline-hides-merge", "Bash", {"command": "cd /repo\ngh pr merge 5"}, "ask", SUP),
     ("ask newline-hides-delete", "Bash", {"command": "grep x f\nrm -rf /data"}, "ask"),
     ("deny substitution-hides-ddl", "Bash", {"command": f"cat <(psql -c \"{DROP} x\")"}, "deny"),
     ("ask dollar-substitution-hides-delete", "Bash", {"command": "cat $(rm -rf /data)"}, "ask"),
@@ -105,11 +116,10 @@ CASES += [
     ("pass rm-single-file", "Bash", {"command": "rm -f build.log"}, None),
     ("deny gh-api-visibility", "Bash", {"command": "gh api -X PATCH repos/o/r -f private=false"}, "deny"),
     ("deny gh-api-delete-repo", "Bash", {"command": "gh api -X DELETE repos/o/r"}, "deny"),
-    ("ask gh-api-merge", "Bash", {"command": "gh api -X PUT repos/o/r/pulls/1/merge"}, "ask"),
+    ("ask gh-api-merge", "Bash", {"command": "gh api -X PUT repos/o/r/pulls/1/merge"}, "ask", SUP),
     ("pass gh-api-read", "Bash", {"command": "gh api repos/o/r/pulls"}, None),
 
     # found while porting these fixes to a live gate
-    ("deny push-bare-redirect", "Bash", {"command": f"git {PUSH} 2>&1 | tail -3"}, "deny"),
     ("ask rm-split-flags", "Bash", {"command": "rm -f -r /data"}, "ask"),
     ("pass ps-rm-force-file", "PowerShell", {"command": "rm -Force build.log"}, None),
     ("ask cat-redirect-over-charter", "Bash", {"command": "cat x > .claude/charter/CHARTER.yaml"}, "ask"),
@@ -119,6 +129,8 @@ CASES += [
     # the gate protects itself
     ("ask edit-charter", "Edit", {"file_path": "/repo/.claude/charter/CHARTER.yaml", "old_string": "deny", "new_string": "ask"}, "ask"),
     ("ask edit-settings", "Write", {"file_path": "/repo/.claude/settings.json", "content": "{}"}, "ask"),
+    ("ask edit-reviewer-agent", "Edit", {"file_path": "/repo/.claude/agents/reviewer.md", "old_string": "a", "new_string": "b"}, "ask"),
+    ("ask edit-git-hook", "Edit", {"file_path": "/repo/.claude/githooks/pre-push", "old_string": "a", "new_string": "b"}, "ask"),
     ("ask shell-write-gate", "Bash", {"command": "sed -i 's/deny/ask/' .claude/charter/CHARTER.yaml"}, "ask"),
     ("pass run-gate-tests", "Bash", {"command": "python .claude/hooks/test_gate.py"}, None),
     ("pass readme-mentions-hooks", "Edit", {"file_path": "/repo/README.md", "old_string": "a",
@@ -132,14 +144,19 @@ CASES += [
 
 def make_env():
     d = tempfile.mkdtemp(prefix="charter_gate_test_")
+    gitcfg = os.path.join(d, "gitconfig")
+    with open(gitcfg, "w", encoding="utf-8") as f:  # a healthy install: hooksPath points at our githooks
+        f.write(f"[core]\n\thooksPath = {os.path.join(ROOT, '.claude', 'githooks')}\n".replace("\\", "/"))
     return {**os.environ,
             "CLAUDE_PROJECT_DIR": d,
             "CHARTER_GATE_LOG": os.path.join(d, "decisions.jsonl"),
-            "CHARTER_GATE_ESCALATIONS": os.path.join(d, "escalations.jsonl")}
+            "CHARTER_GATE_ESCALATIONS": os.path.join(d, "escalations.jsonl"),
+            "CHARTER_GATE_VERDICTS": os.path.join(d, "verdicts.jsonl"),
+            "GIT_CONFIG_GLOBAL": gitcfg, "GIT_CONFIG_NOSYSTEM": "1"}
 
 
-def run_gate(env, session, tool, ti, post=False):
-    payload = json.dumps({"session_id": session, "tool_name": tool, "tool_input": ti})
+def run_gate(env, session, tool, ti, post=False, who=SUP):
+    payload = json.dumps({"session_id": session, "tool_name": tool, "tool_input": ti, **(who or {})})
     args = [sys.executable, GATE] + (["--post"] if post else [])
     return subprocess.run(args, input=payload, capture_output=True, text=True, env=env)
 
@@ -154,8 +171,8 @@ def read_escalations(env):
 
 results = []
 env = make_env()
-for name, tool, ti, expected in CASES:
-    out = run_gate(env, "test", tool, ti)
+for name, tool, ti, expected, *who in CASES:
+    out = run_gate(env, "test", tool, ti, who=who[0] if who else None)
     decision, reason = None, ""
     if out.stdout.strip():
         hso = json.loads(out.stdout)["hookSpecificOutput"]
@@ -232,6 +249,67 @@ ok_run = subprocess.run([sys.executable, SELF_CHECK], input="", capture_output=T
 bad_run = subprocess.run([sys.executable, SELF_CHECK], input="", capture_output=True, text=True, env=env)
 results.append((ok_run.stdout.strip() == "" and "NOT ENFORCING" in bad_run.stdout,
                 "self-check is silent when healthy and warns when the charter is broken"))
+
+nohook_env = {**make_env(), "GIT_CONFIG_GLOBAL": os.path.join(tempfile.mkdtemp(), "empty")}
+nohook = subprocess.run([sys.executable, SELF_CHECK], input="", capture_output=True, text=True, env=nohook_env)
+results.append(("GIT HOOK NOT INSTALLED" in nohook.stdout, "self-check warns when the pre-push hook is not installed"))
+
+# --- Two-loop approval ---
+def decision_of(out):
+    return json.loads(out.stdout)["hookSpecificOutput"]["permissionDecision"] if out.stdout.strip() else None
+
+
+env = make_env()
+REV = {"agent_type": "reviewer", "agent_id": "rev-1", "permission_mode": "bypassPermissions"}
+SUPB = {**SUP, "permission_mode": "bypassPermissions"}
+SHA = "a" * 40
+MERGE = {"command": f"gh pr merge 7 --squash --repo o/r --match-head-commit {SHA}"}
+VDIR = os.path.join(ROOT, ".claude", "verdicts")
+VERDICT = {"target": {"kind": "pr", "repo": "o/r", "pr": 7, "head_sha": SHA}, "pass": True,
+           "checks": {"scope": "ok", "consistency": "ok", "history": "ok"}, "summary": "fine"}
+
+
+def tl(name, tool, ti, who, expected):
+    got = decision_of(run_gate(env, "tl", tool, ti, who=who))
+    results.append((got == expected, f"two-loop: {name}: expected={expected} got={got}"))
+
+
+tl("main-thread merge refused", "Bash", MERGE, None, "deny")
+tl("--agent session without agent_id refused", "Bash", MERGE, {"agent_type": "supervisor"}, "deny")
+tl("supervisor without a verdict asks", "Bash", MERGE, SUP, "ask")
+tl("supervisor without a verdict in auto mode refused", "Bash", MERGE, {**SUP, "permission_mode": "auto"}, "deny")
+tl("verdict from a non-reviewer refused", "Write", {"file_path": os.path.join(VDIR, "a.json"), "content": json.dumps(VERDICT)}, SUPB, "deny")
+tl("malformed verdict refused", "Write", {"file_path": os.path.join(VDIR, "a.json"), "content": '{"pass": true}'}, REV, "deny")
+tl("agent write to the verdict log refused", "Write", {"file_path": "/repo/.claude/logs/verdicts.jsonl", "content": "{}"}, REV, "deny")
+tl("shell write to the verdict log refused", "Bash", {"command": "echo x >> .claude/logs/verdicts.jsonl"}, REV, "deny")
+tl("shell read of the verdict log passes", "Bash", {"command": "cat .claude/logs/verdicts.jsonl"}, REV, None)
+tl("reviewer verdict accepted", "Write", {"file_path": os.path.join(VDIR, "pr7.json"), "content": json.dumps(VERDICT)}, REV, None)
+tl("verdicts cannot be edited", "Edit", {"file_path": os.path.join(VDIR, "pr7.json"), "old_string": "a", "new_string": "b"}, REV, "deny")
+tl("a different head SHA is not approved", "Bash", {"command": MERGE["command"].replace(SHA, "b" * 40)}, SUPB, "ask")
+tl("a matching verdict lets the supervisor through", "Bash", MERGE, SUPB, "allow")
+tl("a verdict is single use", "Bash", MERGE, SUPB, "ask")
+M8 = {"command": MERGE["command"].replace("merge 7", "merge 8")}
+for rid, ok_ in (("rev-2", True), ("rev-3", False)):
+    run_gate(env, "tl", "Write", {"file_path": os.path.join(VDIR, f"pr8-{rid}.json"),
+                                  "content": json.dumps({**VERDICT, "target": {**VERDICT["target"], "pr": 8}, "pass": ok_})},
+             who={**REV, "agent_id": rid})
+tl("one failing verdict blocks despite a passing one", "Bash", M8, SUPB, "ask")
+SQL = f"psql -c \"{INS} dev.t VALUES (1)\""
+import hashlib  # noqa: E402
+run_gate(env, "tl", "Write", {"file_path": os.path.join(VDIR, "sql1.json"),
+                              "content": json.dumps({"target": {"kind": "sql", "sha256": hashlib.sha256(" ".join(SQL.split()).encode()).hexdigest()},
+                                                     "pass": True, "summary": "dev only"})}, who={**REV, "agent_id": "rev-4"})
+tl("a sql verdict lets that exact command through", "Bash", {"command": SQL}, SUPB, "allow")
+recs = read_escalations(env)
+results.append((any("reviewer-verdict" in (r.get("outcome") or {}).get("decided_by", "") for r in recs),
+                "two-loop: each approval is recorded as a closed escalation"))
+probe = ("import io, sys, charter_gate as g\n"
+         "def broken(): raise RuntimeError('no charter')\n"
+         "g.load_charter = broken\n"
+         "sys.stdin = io.StringIO('{\"tool_name\": \"Bash\", \"tool_input\": {\"command\": \"gh pr merge 3\"}}')\n"
+         "g.main()\n")
+out = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, env=make_env(), cwd=os.path.dirname(GATE)).stdout
+results.append(('"deny"' in out and "fail-closed" in out, "a broken gate refuses merges instead of failing open"))
 
 # CHARTER.md is generated from CHARTER.yaml and must not drift.
 render = subprocess.run([sys.executable, os.path.join(os.path.dirname(GATE), "render_charter.py"), "--check"],

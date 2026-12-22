@@ -1,0 +1,6 @@
+# Repos whose main/master branch the pre-push hook protects. One per line:
+#   *              every repo (the default)
+#   your-org/      any remote URL containing this text
+#   path:/work/    any repo whose folder path contains this text
+# Replace * with your own lines if some repos should allow pushes to main.
+*

@@ -1,0 +1,38 @@
+#!/bin/sh
+# pre-push hook: refuses a push to main or master on the repos listed in
+# protected-remotes.txt. The first push of a brand-new repo, where the branch
+# does not exist on the remote yet, is allowed.
+#
+# Install for this repo:      git config core.hooksPath .claude/githooks
+# Or for every repo you have: git config --global core.hooksPath /full/path/to/.claude/githooks
+
+remote_url="$2"
+repo_path="$(git rev-parse --show-toplevel 2>/dev/null)"
+list="$(dirname "$0")/protected-remotes.txt"
+
+protected=0
+if [ -f "$list" ]; then
+  while IFS= read -r pat || [ -n "$pat" ]; do
+    pat="$(printf '%s' "$pat" | tr -d '\r')"
+    case "$pat" in
+      ''|'#'*) continue ;;
+      '*') protected=1 ;;
+      path:*) case "$repo_path" in *"${pat#path:}"*) protected=1 ;; esac ;;
+      *) case "$remote_url" in *"$pat"*) protected=1 ;; esac ;;
+    esac
+  done < "$list"
+fi
+[ "$protected" -eq 1 ] || exit 0
+
+zero="0000000000000000000000000000000000000000"
+while read -r local_ref local_sha remote_ref remote_sha; do
+  case "$remote_ref" in
+    refs/heads/main|refs/heads/master)
+      [ "$remote_sha" = "$zero" ] && continue   # brand-new branch on the remote
+      echo "pre-push: refusing to push to ${remote_ref#refs/heads/} on $remote_url." >&2
+      echo "pre-push: push a feature branch and open a PR." >&2
+      exit 1
+      ;;
+  esac
+done
+exit 0

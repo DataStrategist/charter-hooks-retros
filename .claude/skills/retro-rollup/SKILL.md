@@ -5,11 +5,11 @@ description: Monthly review across all session retros and the charter gate's dec
 
 # Retro rollup
 
-This is the slow layer. The gate acts in milliseconds on every call; the
-retro records one session; the rollup looks at a month of both and decides,
-with the charter owner, what the rules should be next month. Nothing in the
-charter or the instruction files changes without the charter owner agreeing
-in Phase 5.
+The charter holds the rules, the hook enforces them, and the retro and
+rollup together improve them. A retro covers one session. The rollup reads
+a month of retros plus the hook's log, and works out with the charter owner
+what the rules should be next month. Nothing in the charter or the
+instruction files changes until the charter owner agrees in Phase 5.
 
 The charter owner is one named person (on a solo setup, you). On a team,
 charter changes also go through a PR reviewed by someone other than the
@@ -77,6 +77,15 @@ excerpts. Use it to propose:
 - **Add:** every charter candidate from Phase 1. Check each against the
   log: if a rule did fire and the human approved anyway, it is not a gap.
 - **Never move a deny rule to ask.** The deny rules are the trust anchor.
+- **Two-loop rules:** an always-approved ask on an irreversible action is
+  the case [the two-loop](../../../docs/TWO_LOOP.md) exists for. Propose
+  adding the rule to `two_loop.rules` rather than pruning it.
+- **Reviewer verdicts:** read the month's `.claude/logs/verdicts.jsonl`.
+  Count verdicts per reviewer and how often each passed. A reviewer that
+  passed everything is a rubber-stamp candidate: pick two or three of its
+  passes and check them yourself with the charter owner. Also look for
+  approvals (escalations with `decided_by: reviewer-verdict`) that a later
+  retro shows were wrong.
 
 ## Phase 4: Core rules rotation
 

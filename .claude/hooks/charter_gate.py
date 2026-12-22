@@ -24,6 +24,9 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import two_loop  # noqa: E402
+
 CLAUDE_DIR = Path(__file__).resolve().parents[1]
 CHARTER = Path(os.environ.get("CHARTER_PATH") or CLAUDE_DIR / "charter" / "CHARTER.yaml")
 LOG = Path(os.environ.get("CHARTER_GATE_LOG") or CLAUDE_DIR / "logs" / "decisions.jsonl")
@@ -75,6 +78,12 @@ SECRET_PATTERNS = [
     (re.compile(r"(\b[a-z][a-z0-9+.-]*://[^\s:/@]+:)[^\s@/]+(@)", re.I), r"\1<REDACTED>\2"),  # user:pw@host
     (re.compile(r"\b(?:ghp|gho|ghs|github_pat|sk|xox[bp])[-_][A-Za-z0-9_-]{8,}"), "<REDACTED>"),  # known prefixes
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "<REDACTED>"),                         # AWS access key id
+    (re.compile(r"\beyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,}"), "<REDACTED>"),   # JWTs (many SaaS API tokens)
+    (re.compile(r"\b(?:lsv2_(?:pt|sk)_\w{20,}|ops_[\w-]{40,})"), "<REDACTED>"),   # LangSmith, 1Password
+    (re.compile(r"((?:hooks\.slack\.com/services|webhook\.office\.com/webhookb2|[?&]sig=))[^\s\"']+", re.I),
+     r"\1<REDACTED>"),                                                          # webhook URLs
+    (re.compile(r"-----BEGIN ([A-Z]+ )?PRIVATE KEY-----[\s\S]*?(-----END ([A-Z]+ )?PRIVATE KEY-----|\Z)"),
+     "<REDACTED PRIVATE KEY>"),
     (re.compile(r"(\b(?:mysql|snowsql|sqlcmd|mongosh?|redis-cli)\b[^\n]*?\s-[pP]\s*)(?![-\s])\S+"),
      r"\1<REDACTED>"),                                                          # DB CLI -p <password>
 ]
@@ -161,10 +170,27 @@ def builtin_checks(tool, ti):
     return None
 
 
+_CHARTER_CACHE = {}
+
+
+def load_charter():
+    if "c" not in _CHARTER_CACHE:
+        import yaml
+        _CHARTER_CACHE["c"] = yaml.safe_load(CHARTER.read_text(encoding="utf-8"))
+    return _CHARTER_CACHE["c"]
+
+
 def load_rules():
-    import yaml
-    charter = yaml.safe_load(CHARTER.read_text(encoding="utf-8"))
-    return charter.get("rules", [])
+    return load_charter().get("rules", [])
+
+
+# When the gate cannot evaluate, a merge or a database write is refused rather
+# than let through: in bypass mode, failing open would mean no check at all.
+# Keywords are assembled so this file does not trip the sql rules itself.
+_W = r"\s+"
+FAIL_CLOSED = re.compile(r"\bgh\s+pr\s+merge\b|\bgh\s+api\b[^\n]*/pulls/\d+/merge\b|\b(" + "|".join([
+    "in" + "sert" + _W + "into", "de" + "lete" + _W + "from", "mer" + "ge" + _W + "into",
+    "co" + "py" + _W + "into", "up" + "date" + _W + r"\w+" + _W + "set"]) + r")\b", re.I)
 
 
 def path_excluded(rule, ti):
@@ -277,6 +303,28 @@ def close_open_escalation(base, rule_id):
         pass  # fail open
 
 
+def record_verdict_approval(base, rule_id, verdict):
+    """A two-loop approval gets an escalation record opened and closed at once,
+    so the monthly review still sees it, along with who decided."""
+    try:
+        ESCALATIONS.parent.mkdir(parents=True, exist_ok=True)
+        now = datetime.now(timezone.utc)
+        record = {
+            "escalation_id": f"esc_{now.strftime('%Y%m%d_%H%M%S')}_{rule_id}",
+            "session": base.get("session", ""), "tool": base.get("tool", ""),
+            "excerpt": base.get("excerpt", ""), "rule": rule_id,
+            "reason": "two-loop approval", "ts_opened": now.isoformat(timespec="seconds"),
+            "context_snapshot": None, "recommendation": verdict.get("summary"),
+            "outcome": {"decided_by": f"reviewer-verdict {verdict.get('reviewer')} ({verdict.get('verdict_file')})",
+                        "approved_by": base.get("agent_type"), "decision": "approved",
+                        "ts_decided": now.isoformat(timespec="seconds")},
+        }
+        with ESCALATIONS.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
 def main():
     post = "--post" in sys.argv
     try:
@@ -287,6 +335,11 @@ def main():
     ti = payload.get("tool_input", {}) or {}
     excerpt = redact(scannable_text(tool, ti))[:EXCERPT_LIMIT]
     base = {"session": payload.get("session_id", ""), "tool": tool, "excerpt": excerpt}
+    # Set by Claude Code when the call comes from a subagent (or a session run
+    # with --agent). The two-loop approvals depend on it.
+    if payload.get("agent_type"):
+        base["agent_type"] = payload["agent_type"]
+        base["agent_id"] = payload.get("agent_id", "")
 
     if post:
         # Only record executions of calls the gate flagged, to keep the log lean.
@@ -300,11 +353,29 @@ def main():
                 close_open_escalation(base, decision[1])
         return
 
+    verdict = None
     try:
-        decision = evaluate(tool, ti)
+        decision = None
+        tl = two_loop.config(load_charter(), CLAUDE_DIR.parent)
+        if tl:
+            cmd = ti.get("command", "") if tool in ("Bash", "PowerShell") else ""
+            readonly = readonly_search_exception({"action": "ask"}, tool, cmd)
+            decision = two_loop.guard_verdict_files(tl, payload, tool, ti, readonly)
+        if decision is None:
+            decision = evaluate(tool, ti)
+        if decision and tl:
+            *decision, verdict = two_loop.decide(tl, decision, payload, tool, ti)
+            decision = tuple(decision)
     except Exception as e:
-        # Fail open, but loudly: the human must know the gate is not enforcing.
         log({**base, "phase": "pre", "decision": "error", "error": str(e)})
+        if FAIL_CLOSED.search(scannable_text(tool, ti)):
+            print(json.dumps({"hookSpecificOutput": {
+                "hookEventName": "PreToolUse", "permissionDecision": "deny",
+                "permissionDecisionReason": "[charter-gate:fail-closed] The gate could not evaluate this "
+                                            f"merge or database write ({type(e).__name__}: {e}), so it is "
+                                            "refused. Run: python .claude/hooks/self_check.py"}}))
+            return
+        # Fail open, but loudly: the human must know the gate is not enforcing.
         print(json.dumps({"systemMessage": f"CHARTER GATE NOT ENFORCING: {type(e).__name__}: {e}. "
                                            "Run: python .claude/hooks/self_check.py"}))
         return
@@ -323,6 +394,8 @@ def main():
          "reason": reason, "escalate": escalate})
 
     prefix = f"[charter-gate:{rule_id}]"
+    if verdict:
+        record_verdict_approval(base, rule_id, verdict)
     if escalate:
         esc_id = open_escalation(base, rule_id, reason)
         prefix = f"[charter-gate:{rule_id}][escalation:{esc_id}]"
